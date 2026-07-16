@@ -353,7 +353,7 @@ $markerTemporary = "$markerPath.tmp"
 } | ConvertTo-Json | Set-Content -LiteralPath $markerTemporary -Encoding UTF8
 Move-Item -LiteralPath $markerTemporary -Destination $markerPath
 Invoke-Rclone "copyto" $markerPath "$dailyDestination/.offsite-verified.json" "--immutable"
-Invoke-Rclone "cryptcheck" $markerPath "$dailyDestination/.offsite-verified.json" "--one-way"
+Invoke-Rclone "cryptcheck" $versionDirectory $dailyDestination "--one-way" "--include" "/.offsite-verified.json"
 
 $weekPeriod = Get-WeekPeriod -Date $startedAt
 $monthPeriod = Get-MonthPeriod -Date $startedAt

@@ -231,6 +231,11 @@ def test_backup_verifies_same_version_and_backfills_weekly_and_monthly_buckets()
     source = script("backup-services.ps1")
 
     assert "cryptcheck" in source
+    assert (
+        'Invoke-Rclone "cryptcheck" $versionDirectory $dailyDestination "--one-way" '
+        '"--include" "/.offsite-verified.json"'
+    ) in source
+    assert 'Invoke-Rclone "cryptcheck" $markerPath' not in source
     assert "Get-WeekPeriod" in source
     assert "Get-MonthPeriod" in source
     assert "Ensure-PeriodBackup" in source
