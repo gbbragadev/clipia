@@ -17,6 +17,7 @@ _CONTROL_TASKS = (
 )
 
 celery_app.conf.update(
+    task_default_queue=settings.CONTROL_QUEUE,
     task_serializer="json",
     result_serializer="json",
     accept_content=["json"],

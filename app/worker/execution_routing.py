@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -103,6 +104,33 @@ def _has_fresh_desktop_heartbeat(redis_client: DesktopHeartbeatStore, settings: 
     )
 
 
+def _wait_before_deadline(
+    wait: Waiter,
+    duration: float,
+    deadline: float,
+    clock: MonotonicClock,
+) -> bool:
+    """Run an injected waiter without letting it hold routing past the deadline."""
+    finished = threading.Event()
+    failures: list[BaseException] = []
+
+    def run_waiter() -> None:
+        try:
+            wait(duration)
+        except BaseException as exc:  # noqa: BLE001 - preserve injected waiter failures
+            failures.append(exc)
+        finally:
+            finished.set()
+
+    threading.Thread(target=run_waiter, name="clipia-routing-wait", daemon=True).start()
+    remaining = max(0.0, deadline - clock())
+    if not finished.wait(remaining):
+        return False
+    if failures:
+        raise failures[0]
+    return clock() <= deadline
+
+
 def choose_execution_target(
     redis_client: DesktopHeartbeatStore,
     wake_sender: WakeSender,
@@ -122,8 +150,7 @@ def choose_execution_target(
     deadline = clock() + timeout
     while (remaining := deadline - clock()) > 0:
         duration = min(poll_interval, remaining)
-        wait(duration)
-        if clock() > deadline:
+        if not _wait_before_deadline(wait, duration, deadline, clock):
             break
         if _has_fresh_desktop_heartbeat(redis_client, settings):
             return "desktop"

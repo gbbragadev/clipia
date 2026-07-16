@@ -142,6 +142,31 @@ def test_wake_wait_uses_monotonic_deadline_capped_at_180_seconds():
     assert clock.current == 180
 
 
+def test_blocking_waiter_cannot_hold_routing_past_the_deadline():
+    redis_client = HeartbeatRedis(None, ttl=-2)
+    release_waiter = threading.Event()
+
+    def blocked_wait(_seconds: float) -> None:
+        release_waiter.wait(2)
+
+    started = time.monotonic()
+    try:
+        target = choose_execution_target(
+            redis_client,
+            lambda: None,
+            blocked_wait,
+            routing_settings(
+                DESKTOP_WAKE_TIMEOUT_SECONDS=0.05,
+                DESKTOP_HEARTBEAT_POLL_SECONDS=0.05,
+            ),
+        )
+    finally:
+        release_waiter.set()
+
+    assert target == "notebook"
+    assert time.monotonic() - started < 0.5
+
+
 def test_desktop_heartbeat_that_appears_after_wake_is_selected():
     redis_client = HeartbeatRedis(None, ttl=-2)
     wake_calls: list[bool] = []
@@ -418,6 +443,7 @@ def test_beat_reconcile_and_cleanup_work_is_routed_to_control_queue():
         "reconcile_credit_ledger",
     }
 
+    assert celery_app.conf.task_default_queue == "control"
     for entry in celery_app.conf.beat_schedule.values():
         assert entry["options"]["queue"] == "control"
     for task_name in control_tasks:
