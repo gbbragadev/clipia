@@ -90,7 +90,10 @@ switch ($TaskName) {
         & (Join-Path $clipiaRoot 'scripts\_run-frontend.ps1') -Root $clipiaRoot
     }
     'Traco-Stack' {
-        Set-ConfiguredEnvironment -Keys @('TU_DATABASE_URL', 'TRACO_DATABASE_URL', 'TRACO_WEB_DATABASE_URL')
+        Set-ConfiguredEnvironment -Keys @(
+            'TU_DATABASE_URL', 'TRACO_DATABASE_URL', 'TRACO_WEB_DATABASE_URL',
+            'NEXT_PUBLIC_BASE_PATH', 'NEXT_PUBLIC_ENGINE_URL', 'NEXT_PUBLIC_MOCK', 'NODE_ENV'
+        )
         Set-TaskEnvironment
         $dockerEnv = [string](Get-RequiredConfigValue -Config $config -Name 'DockerEnvPath')
         $env:DATABASE_URL = [string](Get-RequiredConfigValue -Config $config.Environment -Name 'TRACO_WEB_DATABASE_URL')

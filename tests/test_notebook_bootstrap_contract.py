@@ -162,9 +162,14 @@ def test_private_runtime_paths_are_explicit_and_outside_repositories() -> None:
         "BACKEND_URL",
         "TRUSTED_HOSTS",
         "TRACO_WEB_DATABASE_URL",
+        "NEXT_PUBLIC_BASE_PATH",
+        "NEXT_PUBLIC_ENGINE_URL",
+        "NEXT_PUBLIC_MOCK",
         "RCLONE_CONFIG",
     ):
         assert key in template
+        if key.startswith("NEXT_PUBLIC_"):
+            assert key in service_runner
     assert "scripts\\fixtures\\restore-sample-project" in template
     assert "127.0.0.1:5436/postgres" in template
 
