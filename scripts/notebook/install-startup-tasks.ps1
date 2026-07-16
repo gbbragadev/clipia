@@ -21,6 +21,16 @@ $principalName = "$env:COMPUTERNAME\$serviceAccount"
 $launcher = Join-Path $PSScriptRoot 'run-service-task.ps1'
 $powershell = (Get-Command powershell.exe -ErrorAction Stop).Source
 $startup = New-ScheduledTaskTrigger -AtStartup
+$resumeEventClass = Get-CimClass -Namespace 'Root/Microsoft/Windows/TaskScheduler' `
+    -ClassName 'MSFT_TaskEventTrigger' -ErrorAction Stop
+$resumeSubscription = "<QueryList><Query Id='0' Path='System'><Select Path='System'>" +
+    "*[System[Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1]]" +
+    '</Select></Query></QueryList>'
+$resume = New-CimInstance -CimClass $resumeEventClass -ClientOnly -Property @{
+    Enabled = $true
+    Subscription = $resumeSubscription
+    Delay = 'PT10S'
+}
 $settings = New-ScheduledTaskSettingsSet -RestartCount 99 -RestartInterval (New-TimeSpan -Minutes 1) `
     -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable -MultipleInstances IgnoreNew
 $principal = New-ScheduledTaskPrincipal -UserId $principalName -LogonType Password -RunLevel Limited
@@ -57,7 +67,7 @@ $startupTasks = [ordered]@{
     'Cloudflared' = 'Cloudflared'
 }
 foreach ($entry in $startupTasks.GetEnumerator()) {
-    Register-AlwaysOnTask -Name $entry.Key -ServiceTask $entry.Value -Triggers @($startup)
+    Register-AlwaysOnTask -Name $entry.Key -ServiceTask $entry.Value -Triggers @($startup, $resume)
 }
 
 $archiveDaily = New-ScheduledTaskTrigger -Daily -At '01:30'
@@ -70,7 +80,8 @@ Register-AlwaysOnTask -Name 'RestoreDrill' -ServiceTask 'RestoreDrill' -Triggers
 $tailscaleAction = New-ScheduledTaskAction -Execute $powershell `
     -Argument '-NoProfile -NonInteractive -Command "Start-Service -Name Tailscale -ErrorAction Stop"'
 $tailscalePrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-$tailscaleTask = New-ScheduledTask -Action $tailscaleAction -Trigger $startup -Settings $settings -Principal $tailscalePrincipal
+$tailscaleTask = New-ScheduledTask -Action $tailscaleAction -Trigger @($startup, $resume) `
+    -Settings $settings -Principal $tailscalePrincipal
 if ($PSCmdlet.ShouldProcess("$TaskPrefix-Tailscale", 'Registrar recuperacao do servico Tailscale')) {
     Register-ScheduledTask -TaskName "$TaskPrefix-Tailscale" -InputObject $tailscaleTask -Force | Out-Null
 }

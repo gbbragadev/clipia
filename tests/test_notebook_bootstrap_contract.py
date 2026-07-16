@@ -102,6 +102,13 @@ def test_docker_is_enabled_only_after_wsl_restarts_with_systemd() -> None:
 def test_startup_tasks_run_without_login_and_restart() -> None:
     source = read("install-startup-tasks.ps1")
     assert "New-ScheduledTaskTrigger -AtStartup" in source
+    assert "MSFT_TaskEventTrigger" in source
+    assert "Microsoft-Windows-Power-Troubleshooter" in source
+    assert "EventID=1" in source
+    assert "Delay = 'PT10S'" in source
+    assert "-Triggers @($startup, $resume)" in source
+    assert "-Triggers @($startup, $archiveDaily)" in source
+    assert "-Triggers @($startup, $backupDaily)" in source
     assert "TASK_LOGON_PASSWORD" in source
     assert "RestartCount" in source and "RestartInterval" in source
     for task in ("Clipia-Control", "Clipia-RenderNotebook", "Traco-Stack", "StatusPage", "Ops-Companion"):
