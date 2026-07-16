@@ -87,8 +87,10 @@ $kindleDetail = 'request-failed'
 foreach ($kindleAttempt in 1..2) {
     try {
         $kindle = Invoke-WebRequest -UseBasicParsing -Uri ([string]$smoke.LocalKindleUrl) -TimeoutSec 10
-        $forbidden = @('http://', 'https://', '127.0.0.1', '100.64.', 'token', '/api/', 'raw-error') |
-            Where-Object { $kindle.Content.Contains($_) }
+        $forbidden = @(
+            @('http://', 'https://', '127.0.0.1', '100.64.', 'token', '/api/', 'raw-error') |
+                Where-Object { $kindle.Content.Contains($_) }
+        )
         if ($forbidden.Count -gt 0) {
             $kindleDetail = 'forbidden-content'
             break
