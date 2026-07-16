@@ -32,7 +32,7 @@
 - Modify: `app/db/models.py`
 - Modify: `app/worker/celery_app.py`
 - Modify: `app/worker/tasks.py`
-- Create: `alembic/versions/<revision>_job_dispatch_execution_target.py`
+- Create: `alembic/versions/20260716_0001_job_dispatch_execution_target.py`
 
 **Interfaces:**
 - Produces: `ExecutionTarget = Literal["desktop", "notebook"]`.
@@ -78,7 +78,7 @@
 - Create: `app/services/job_archive.py`
 - Create: `tests/test_job_archive.py`
 - Modify: `app/db/models.py`
-- Create: `alembic/versions/<revision>_job_archives.py`
+- Create: `alembic/versions/20260716_0002_job_archives.py`
 - Create: `scripts/archive-completed-jobs.ps1`
 - Create: `scripts/backup-services.ps1`
 - Create: `scripts/test-backup-restore.ps1`
