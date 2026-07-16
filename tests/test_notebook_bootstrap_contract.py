@@ -84,8 +84,11 @@ def test_docker_is_enabled_only_after_wsl_restarts_with_systemd() -> None:
     source = read("bootstrap-notebook.ps1")
 
     assert "systemctl enable docker" not in source
-    assert "systemctl enable --now docker" in source
-    assert source.index("wsl.exe --terminate") < source.index("systemctl enable --now docker")
+    assert "for attempt in $(seq 1 30)" in source
+    assert "systemctl enable --now docker 2>&1" in source
+    assert "systemctl is-enabled --quiet docker" in source
+    assert "systemctl is-active --quiet docker" in source
+    assert source.index("wsl.exe --terminate") < source.index("$activationEncoded | base64 -d | bash")
 
 
 def test_startup_tasks_run_without_login_and_restart() -> None:

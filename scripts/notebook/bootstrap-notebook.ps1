@@ -282,8 +282,22 @@ printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.do
 apt-get update
 apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
 '@
+$dockerActivation = @'
+set -uo pipefail
+for attempt in $(seq 1 30); do
+  if systemctl enable --now docker 2>&1 &&
+     systemctl is-enabled --quiet docker &&
+     systemctl is-active --quiet docker; then
+    exit 0
+  fi
+  sleep 2
+done
+systemctl status docker --no-pager 2>&1
+exit 1
+'@
 if ($PSCmdlet.ShouldProcess($DistroName, 'Habilitar systemd e instalar Docker Engine/Compose')) {
     $bootstrapEncoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($linuxBootstrap))
+    $activationEncoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($dockerActivation))
     $distroLiteral = ConvertTo-PowerShellLiteral $DistroName
     Invoke-AsServiceAccount -Credential $credential -ScriptText (
         "& wsl.exe -d $distroLiteral -u root --exec bash -lc 'echo $bootstrapEncoded | base64 -d | bash'"
@@ -291,7 +305,7 @@ if ($PSCmdlet.ShouldProcess($DistroName, 'Habilitar systemd e instalar Docker En
     Invoke-AsServiceAccount -Credential $credential -ScriptText "& wsl.exe --terminate $distroLiteral" | Out-Null
     Start-Sleep -Seconds 2
     Invoke-AsServiceAccount -Credential $credential -ScriptText (
-        "& wsl.exe -d $distroLiteral -u root --exec systemctl enable --now docker"
+        "& wsl.exe -d $distroLiteral -u root --exec bash -lc 'echo $activationEncoded | base64 -d | bash'"
     ) | Out-Null
 }
 
