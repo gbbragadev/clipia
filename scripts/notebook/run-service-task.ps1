@@ -144,14 +144,16 @@ switch ($TaskName) {
         & $cloudflared tunnel --config $cloudflareConfig run
     }
     'Archive' {
-        Set-ConfiguredEnvironment -Keys @('DATABASE_URL', 'RCLONE_CRYPT_REMOTE', 'RCLONE_CONFIG', 'STORAGE_DIR')
+        Set-ConfiguredEnvironment -Keys @(
+            'DATABASE_URL', 'RCLONE_CRYPT_REMOTE', 'RCLONE_CONFIG', 'RCLONE_EXE', 'STORAGE_DIR'
+        )
         Set-TaskEnvironment
         $python = Join-Path $clipiaRoot '.venv312\Scripts\python.exe'
         & (Join-Path $clipiaRoot 'scripts\archive-completed-jobs.ps1') -PythonPath $python
     }
     'Backup' {
         Set-ConfiguredEnvironment -Keys @(
-            'CLIPIA_DATABASE_URL', 'TRACO_DATABASE_URL', 'RCLONE_CRYPT_REMOTE', 'RCLONE_CONFIG'
+            'CLIPIA_DATABASE_URL', 'TRACO_DATABASE_URL', 'RCLONE_CRYPT_REMOTE', 'RCLONE_CONFIG', 'RCLONE_EXE'
         )
         Set-TaskEnvironment
         $statusDatabase = [string](Get-RequiredConfigValue -Config $config -Name 'StatusDatabasePath')

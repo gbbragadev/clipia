@@ -44,6 +44,8 @@ def test_backup_produces_custom_postgres_and_consistent_sqlite_backups() -> None
     assert re.search(r"(?i)sqlite3(?:\.exe)?.*\.backup", source, re.DOTALL)
     assert not re.search(r"(?i)Copy-Item[^\n]*(status\.db|sqlite)", source)
     assert "RCLONE_CRYPT_REMOTE" in source
+    assert "RCLONE_EXE" in source
+    assert "& $rcloneExe" in source or "& $script:rcloneExe" in source
     assert re.search(r'(?i)["\']copy["\']', source)
     assert not re.search(r"(?i)rclone(?:\.exe)?\s+sync\b", source)
 
@@ -70,6 +72,12 @@ def test_backup_includes_reproducible_configuration_and_restore_scripts_without_
     assert "test-backup-restore.ps1" in source
     assert "archive-completed-jobs.ps1" in source
     assert not re.search(r"(?i)(password|token|secret)\s*=\s*[\"\'][^\"\'$]+[\"\']", source)
+
+
+def test_archive_uses_configured_rclone_executable() -> None:
+    source = (REPO_ROOT / "scripts" / "archive_completed_jobs.py").read_text(encoding="utf-8")
+
+    assert 'os.environ.get("RCLONE_EXE", "rclone")' in source
 
 
 def test_restore_uses_unique_isolated_destinations_and_emits_machine_readable_result() -> None:

@@ -62,6 +62,7 @@
         RESTORE_RESULT_PATH = 'C:\ProgramData\ClipiaAlwaysOn\restore-tests\latest.json'
         RCLONE_CRYPT_REMOTE = 'gdrive-crypt:always-on'
         RCLONE_CONFIG = 'C:\ProgramData\ClipiaAlwaysOn\secrets\rclone.conf'
+        RCLONE_EXE = 'C:\ProgramData\ClipiaAlwaysOn\tools\rclone.exe'
         RESTORE_POSTGRES_ADMIN_URL = 'postgresql://restore:CHANGE_ME@127.0.0.1:5436/postgres'
         JWT_SECRET = 'CHANGE_ME_AT_LEAST_32_RANDOM_CHARACTERS'
         CORS_ORIGINS = 'https://clipia.example.com'

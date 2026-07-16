@@ -104,7 +104,11 @@ async def run_completed_job_archives(
         raise RuntimeError("RCLONE_CRYPT_REMOTE is required")
     effective_storage_root = storage_root or Path(settings.STORAGE_DIR)
     filesystem = RootedArchiveFileSystem(effective_storage_root)
-    uploader = RcloneCryptUploader(filesystem, crypt_remote)
+    uploader = RcloneCryptUploader(
+        filesystem,
+        crypt_remote,
+        executable=os.environ.get("RCLONE_EXE", "rclone"),
+    )
     outcomes: list[dict[str, object]] = []
 
     async with worker_session() as session:

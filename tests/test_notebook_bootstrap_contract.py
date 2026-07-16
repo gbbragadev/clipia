@@ -166,6 +166,7 @@ def test_private_runtime_paths_are_explicit_and_outside_repositories() -> None:
         "NEXT_PUBLIC_ENGINE_URL",
         "NEXT_PUBLIC_MOCK",
         "RCLONE_CONFIG",
+        "RCLONE_EXE",
     ):
         assert key in template
         if key.startswith("NEXT_PUBLIC_"):

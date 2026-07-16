@@ -37,6 +37,12 @@ if ($isDryRun) {
 }
 
 $cryptRemote = $env:RCLONE_CRYPT_REMOTE
+$rcloneExe = if (-not [string]::IsNullOrWhiteSpace($env:RCLONE_EXE)) {
+    $env:RCLONE_EXE
+}
+else {
+    (Get-Command rclone.exe -ErrorAction Stop).Source
+}
 $clipiaDatabaseUrl = $env:CLIPIA_DATABASE_URL
 $tracoDatabaseUrl = $env:TRACO_DATABASE_URL
 if ([string]::IsNullOrWhiteSpace($cryptRemote) -or -not $cryptRemote.Contains(":")) {
@@ -65,7 +71,7 @@ if ($sampleProjectFiles.Count -eq 0) {
 function Invoke-Rclone {
     param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments)
 
-    & rclone @Arguments
+    & $script:rcloneExe @Arguments
     if ($LASTEXITCODE -ne 0) {
         throw "rclone $($Arguments[0]) failed with exit code $LASTEXITCODE"
     }
@@ -143,7 +149,7 @@ function Get-MonthPeriod {
 function Test-RemotePeriodMarker {
     param([string]$Destination, [string]$ExpectedPeriod)
 
-    $markerJson = (& rclone cat "$Destination/.period-verified.json" 2>$null | Out-String)
+    $markerJson = (& $rcloneExe cat "$Destination/.period-verified.json" 2>$null | Out-String)
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($markerJson)) {
         return $false
     }
@@ -159,7 +165,7 @@ function Test-RemotePeriodMarker {
 function Test-RemoteDailyMarker {
     param([string]$Destination, [string]$ExpectedVersion)
 
-    $markerJson = (& rclone cat "$Destination/.offsite-verified.json" 2>$null | Out-String)
+    $markerJson = (& $rcloneExe cat "$Destination/.offsite-verified.json" 2>$null | Out-String)
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($markerJson)) {
         return $false
     }
@@ -181,7 +187,7 @@ function Ensure-PeriodBackup {
     )
 
     Invoke-Rclone "mkdir" $BucketRoot
-    $existing = @(rclone lsf $BucketRoot "--dirs-only") | ForEach-Object { $_.TrimEnd('/') }
+    $existing = @(& $rcloneExe lsf $BucketRoot "--dirs-only") | ForEach-Object { $_.TrimEnd('/') }
     if ($LASTEXITCODE -ne 0) {
         throw "Unable to list period backups under $BucketRoot"
     }
@@ -222,7 +228,7 @@ function Remove-OldRemoteVersions {
     )
 
     Invoke-Rclone "mkdir" $BucketRoot
-    $listedVersions = @(rclone lsf $BucketRoot "--dirs-only") |
+    $listedVersions = @(& $rcloneExe lsf $BucketRoot "--dirs-only") |
         ForEach-Object { $_.TrimEnd('/') } |
         Where-Object { $_ -match $VersionPattern }
     if ($LASTEXITCODE -ne 0) {
