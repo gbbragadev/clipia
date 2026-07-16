@@ -68,12 +68,39 @@ if ($sampleProjectFiles.Count -eq 0) {
     throw "Sample project source is empty: $SampleProjectPath"
 }
 
+function Start-RcloneProcess {
+    param([Parameter(Mandatory = $true)][string[]]$Arguments)
+
+    $captureId = [guid]::NewGuid().ToString("N")
+    $stdoutPath = Join-Path $env:TEMP "clipia-rclone-$captureId.out"
+    $stderrPath = Join-Path $env:TEMP "clipia-rclone-$captureId.err"
+    try {
+        $process = Start-Process -FilePath $script:rcloneExe -ArgumentList $Arguments `
+            -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath `
+            -Wait -PassThru -NoNewWindow
+        return [pscustomobject]@{
+            ExitCode = $process.ExitCode
+            Stdout = if (Test-Path -LiteralPath $stdoutPath) { [IO.File]::ReadAllText($stdoutPath) } else { "" }
+            Stderr = if (Test-Path -LiteralPath $stderrPath) { [IO.File]::ReadAllText($stderrPath) } else { "" }
+        }
+    }
+    finally {
+        foreach ($capturePath in @($stdoutPath, $stderrPath)) {
+            if (Test-Path -LiteralPath $capturePath) {
+                [IO.File]::Delete($capturePath)
+            }
+        }
+    }
+}
+
 function Invoke-Rclone {
     param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments)
 
-    & $script:rcloneExe @Arguments
-    if ($LASTEXITCODE -ne 0) {
-        throw "rclone $($Arguments[0]) failed with exit code $LASTEXITCODE"
+    $result = Start-RcloneProcess -Arguments $Arguments
+    if ($result.ExitCode -ne 0) {
+        $detail = $result.Stderr.Trim()
+        if ($detail.Length -gt 1000) { $detail = $detail.Substring($detail.Length - 1000) }
+        throw "rclone $($Arguments[0]) failed with exit code $($result.ExitCode): $detail"
     }
 }
 
@@ -149,8 +176,9 @@ function Get-MonthPeriod {
 function Test-RemotePeriodMarker {
     param([string]$Destination, [string]$ExpectedPeriod)
 
-    $markerJson = (& $rcloneExe cat "$Destination/.period-verified.json" 2>$null | Out-String)
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($markerJson)) {
+    $capture = Start-RcloneProcess -Arguments @("cat", "$Destination/.period-verified.json")
+    $markerJson = $capture.Stdout
+    if ($capture.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($markerJson)) {
         return $false
     }
     try {
@@ -165,8 +193,9 @@ function Test-RemotePeriodMarker {
 function Test-RemoteDailyMarker {
     param([string]$Destination, [string]$ExpectedVersion)
 
-    $markerJson = (& $rcloneExe cat "$Destination/.offsite-verified.json" 2>$null | Out-String)
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($markerJson)) {
+    $capture = Start-RcloneProcess -Arguments @("cat", "$Destination/.offsite-verified.json")
+    $markerJson = $capture.Stdout
+    if ($capture.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($markerJson)) {
         return $false
     }
     try {
@@ -187,10 +216,13 @@ function Ensure-PeriodBackup {
     )
 
     Invoke-Rclone "mkdir" $BucketRoot
-    $existing = @(& $rcloneExe lsf $BucketRoot "--dirs-only") | ForEach-Object { $_.TrimEnd('/') }
-    if ($LASTEXITCODE -ne 0) {
+    $capture = Start-RcloneProcess -Arguments @("lsf", $BucketRoot, "--dirs-only")
+    if ($capture.ExitCode -ne 0) {
         throw "Unable to list period backups under $BucketRoot"
     }
+    $existing = @($capture.Stdout -split "`r?`n") |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+        ForEach-Object { $_.TrimEnd('/') }
     foreach ($existingVersion in ($existing | Where-Object { $_ -match "^$([regex]::Escape($Period))-\d{8}T\d{6}Z$" })) {
         if (Test-RemotePeriodMarker -Destination "$BucketRoot/$existingVersion" -ExpectedPeriod $Period) {
             return
@@ -228,12 +260,14 @@ function Remove-OldRemoteVersions {
     )
 
     Invoke-Rclone "mkdir" $BucketRoot
-    $listedVersions = @(& $rcloneExe lsf $BucketRoot "--dirs-only") |
-        ForEach-Object { $_.TrimEnd('/') } |
-        Where-Object { $_ -match $VersionPattern }
-    if ($LASTEXITCODE -ne 0) {
+    $capture = Start-RcloneProcess -Arguments @("lsf", $BucketRoot, "--dirs-only")
+    if ($capture.ExitCode -ne 0) {
         throw "Unable to list remote backup versions under $BucketRoot"
     }
+    $listedVersions = @($capture.Stdout -split "`r?`n") |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+        ForEach-Object { $_.TrimEnd('/') } |
+        Where-Object { $_ -match $VersionPattern }
     $verifiedVersions = foreach ($version in $listedVersions) {
         $destination = "$BucketRoot/$version"
         $verified = switch ($MarkerKind) {

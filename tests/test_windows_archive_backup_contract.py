@@ -45,7 +45,8 @@ def test_backup_produces_custom_postgres_and_consistent_sqlite_backups() -> None
     assert not re.search(r"(?i)Copy-Item[^\n]*(status\.db|sqlite)", source)
     assert "RCLONE_CRYPT_REMOTE" in source
     assert "RCLONE_EXE" in source
-    assert "& $rcloneExe" in source or "& $script:rcloneExe" in source
+    assert "Start-Process -FilePath $script:rcloneExe" in source
+    assert "RedirectStandardOutput" in source and "RedirectStandardError" in source
     assert re.search(r'(?i)["\']copy["\']', source)
     assert not re.search(r"(?i)rclone(?:\.exe)?\s+sync\b", source)
 
