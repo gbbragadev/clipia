@@ -169,6 +169,44 @@ def test_worker_launcher_subscribes_to_one_explicit_named_queue() -> None:
     assert "$env:WORKER_EXECUTION_TARGET = $ExecutionTarget" in script
 
 
+def test_worker_launcher_redirects_attempts_then_appends_to_durable_logs() -> None:
+    script = _script("_run-worker.ps1")
+
+    assert "-RedirectStandardOutput $attemptOutputLog" in script
+    assert "-RedirectStandardError $attemptErrorLog" in script
+    assert "Merge-WorkerAttemptLog -AttemptPath $attemptOutputLog -DestinationPath $workerLog" in script
+    assert "Merge-WorkerAttemptLog -AttemptPath $attemptErrorLog -DestinationPath $workerErrorLog" in script
+    assert "-RedirectStandardOutput $workerLog" not in script
+    assert "-RedirectStandardError $workerErrorLog" not in script
+
+
+def test_worker_attempt_log_merge_preserves_previous_restarts(tmp_path: Path) -> None:
+    helper = SCRIPTS / "worker-launcher-core.ps1"
+    attempt_one = tmp_path / "attempt-one.tmp"
+    attempt_two = tmp_path / "attempt-two.tmp"
+    durable = tmp_path / "worker.log"
+    command = f"""
+$ErrorActionPreference = 'Stop'
+. '{helper}'
+[IO.File]::WriteAllText('{attempt_one}', 'first', [Text.UTF8Encoding]::new($false))
+Merge-WorkerAttemptLog -AttemptPath '{attempt_one}' -DestinationPath '{durable}'
+[IO.File]::WriteAllText('{attempt_two}', 'second', [Text.UTF8Encoding]::new($false))
+Merge-WorkerAttemptLog -AttemptPath '{attempt_two}' -DestinationPath '{durable}'
+if ([IO.File]::ReadAllText('{durable}') -ne 'firstsecond') {{ throw 'durable log was replaced' }}
+if ((Test-Path '{attempt_one}') -or (Test-Path '{attempt_two}')) {{ throw 'attempt files were not removed' }}
+"""
+
+    completed = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", command],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+
+
 def test_notebook_launcher_is_cpu_only_single_concurrency_and_below_normal() -> None:
     script = _script("run-notebook-worker.ps1")
     generic_launcher = _script("_run-worker.ps1")
@@ -197,7 +235,12 @@ def test_qsv_benchmark_is_non_mutating_and_records_both_reference_renders() -> N
 
 @pytest.mark.parametrize(
     "script_name",
-    ["_run-worker.ps1", "run-notebook-worker.ps1", "benchmark-qsv.ps1"],
+    [
+        "_run-worker.ps1",
+        "worker-launcher-core.ps1",
+        "run-notebook-worker.ps1",
+        "benchmark-qsv.ps1",
+    ],
 )
 def test_worker_operational_scripts_parse_without_execution(script_name: str) -> None:
     path = SCRIPTS / script_name

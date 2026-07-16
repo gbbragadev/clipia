@@ -13,6 +13,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'worker-launcher-core.ps1')
 
 if ($Queue -eq 'render.desktop' -and $ExecutionTarget -ne 'desktop') {
     throw 'render.desktop requires ExecutionTarget=desktop'
@@ -75,13 +76,16 @@ $workerArguments = @(
 )
 
 while ($true) {
+    $attemptId = "{0}-{1}" -f $PID, [Guid]::NewGuid().ToString('N')
+    $attemptOutputLog = Join-Path $storage "worker-$queueLogName.$attemptId.out.tmp"
+    $attemptErrorLog = Join-Path $storage "worker-$queueLogName.$attemptId.err.tmp"
     $workerProcess = Start-Process -FilePath $python `
         -ArgumentList $workerArguments `
         -WorkingDirectory $root `
         -NoNewWindow `
         -PassThru `
-        -RedirectStandardOutput $workerLog `
-        -RedirectStandardError $workerErrorLog
+        -RedirectStandardOutput $attemptOutputLog `
+        -RedirectStandardError $attemptErrorLog
     if (-not $workerProcess.HasExited) {
         $workerProcess.PriorityClass = [System.Enum]::Parse(
             [System.Diagnostics.ProcessPriorityClass],
@@ -89,6 +93,8 @@ while ($true) {
         )
     }
     $workerProcess.WaitForExit()
+    Merge-WorkerAttemptLog -AttemptPath $attemptOutputLog -DestinationPath $workerLog
+    Merge-WorkerAttemptLog -AttemptPath $attemptErrorLog -DestinationPath $workerErrorLog
     Add-Content -Path $workerLog -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') Worker $Queue encerrou. Reiniciando em 5s..."
     Start-Sleep -Seconds 5
 }
