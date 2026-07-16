@@ -281,7 +281,6 @@ chmod a+r /etc/apt/keyrings/docker.asc
 printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu %s stable\n' "$(dpkg --print-architecture)" "$VERSION_CODENAME" >/etc/apt/sources.list.d/docker.list
 apt-get update
 apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-systemctl enable docker
 '@
 if ($PSCmdlet.ShouldProcess($DistroName, 'Habilitar systemd e instalar Docker Engine/Compose')) {
     $bootstrapEncoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($linuxBootstrap))
@@ -292,7 +291,7 @@ if ($PSCmdlet.ShouldProcess($DistroName, 'Habilitar systemd e instalar Docker En
     Invoke-AsServiceAccount -Credential $credential -ScriptText "& wsl.exe --terminate $distroLiteral" | Out-Null
     Start-Sleep -Seconds 2
     Invoke-AsServiceAccount -Credential $credential -ScriptText (
-        "& wsl.exe -d $distroLiteral -u root --exec systemctl start docker"
+        "& wsl.exe -d $distroLiteral -u root --exec systemctl enable --now docker"
     ) | Out-Null
 }
 

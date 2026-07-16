@@ -80,6 +80,14 @@ def test_recursive_acl_grants_are_inherited_from_the_tree_root() -> None:
     assert not re.search(r"/grant:r[^\r\n]+\(OI\)\(CI\)[^\r\n]+/T\s+/C", bootstrap)
 
 
+def test_docker_is_enabled_only_after_wsl_restarts_with_systemd() -> None:
+    source = read("bootstrap-notebook.ps1")
+
+    assert "systemctl enable docker" not in source
+    assert "systemctl enable --now docker" in source
+    assert source.index("wsl.exe --terminate") < source.index("systemctl enable --now docker")
+
+
 def test_startup_tasks_run_without_login_and_restart() -> None:
     source = read("install-startup-tasks.ps1")
     assert "New-ScheduledTaskTrigger -AtStartup" in source
