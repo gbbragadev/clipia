@@ -541,6 +541,51 @@ class Job(Base):
     telemetry: Mapped[dict | None] = mapped_column(JsonType, nullable=True)
 
     user: Mapped["User"] = relationship(back_populates="jobs")
+    archive: Mapped["JobArchive | None"] = relationship(
+        back_populates="job",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        uselist=False,
+    )
+
+
+class JobArchive(Base):
+    """Durable ledger for one verified, resumable archive per job."""
+
+    __tablename__ = "job_archives"
+    __table_args__ = (
+        UniqueConstraint("job_id", name="uq_job_archive_job_id"),
+        CheckConstraint(
+            "state IN ('pending', 'uploaded', 'verified', 'purged', 'failed')",
+            name="ck_job_archive_state",
+        ),
+        Index("ix_job_archive_state_updated", "state", "updated_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(GUID(), primary_key=True, default=uuid.uuid4)
+    job_id: Mapped[uuid.UUID] = mapped_column(
+        GUID(),
+        ForeignKey("jobs.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    state: Mapped[str] = mapped_column(String(20), nullable=False, default="pending", server_default="pending")
+    remote_manifest_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    manifest: Mapped[dict | None] = mapped_column(JsonType, nullable=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    purged_paths: Mapped[list[str]] = mapped_column(
+        JsonType,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'"),
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    uploaded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    purged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    job: Mapped["Job"] = relationship(back_populates="archive")
 
 
 class JobDispatch(Base):
