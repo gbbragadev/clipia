@@ -18,7 +18,18 @@ New-Item -ItemType Directory -Path $runtimeRoot -Force | Out-Null
 $env:ENVIRONMENT = 'production'
 Set-Location $root
 while ($true) {
-    & .\.venv312\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8005 *>&1 | Out-File -Append -Encoding utf8 $logPath
+    # Uvicorn emits normal startup messages on stderr. Windows PowerShell 5.1
+    # turns those lines into NativeCommandError records and the service runner
+    # invokes this script with ErrorActionPreference=Stop, which would terminate
+    # an otherwise healthy API during startup.
+    $previousErrorActionPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & .\.venv312\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8005 *>&1 | Out-File -Append -Encoding utf8 $logPath
+    }
+    finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
     Add-Content -Path $logPath -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') Backend encerrou. Reiniciando em 5s..."
     Start-Sleep 5
 }

@@ -148,7 +148,9 @@ def test_private_runtime_paths_are_explicit_and_outside_repositories() -> None:
 
     for script in ("_run-backend.ps1", "_run-worker.ps1", "_run-frontend.ps1"):
         assert "SERVICE_RUNTIME_DIR" in (ROOT / "scripts" / script).read_text(encoding="utf-8")
-    assert "CLOUDFLARE_API_TOKEN" not in (ROOT / "scripts" / "_run-backend.ps1").read_text(encoding="utf-8")
+    backend_launcher = (ROOT / "scripts" / "_run-backend.ps1").read_text(encoding="utf-8")
+    assert "$ErrorActionPreference = 'Continue'" in backend_launcher
+    assert "CLOUDFLARE_API_TOKEN" not in backend_launcher
     assert "CLOUDFLARE_API_TOKEN" not in (ROOT / "scripts" / "_run-worker.ps1").read_text(encoding="utf-8")
 
     template = read("always-on.config.example.psd1")
