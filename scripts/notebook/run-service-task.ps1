@@ -15,6 +15,11 @@ if ($config.Environment -is [hashtable]) {
         Set-Item -Path "env:$($entry.Key)" -Value ([string]$entry.Value)
     }
 }
+if ($config.TaskEnvironment -is [hashtable] -and $config.TaskEnvironment[$TaskName] -is [hashtable]) {
+    foreach ($entry in $config.TaskEnvironment[$TaskName].GetEnumerator()) {
+        Set-Item -Path "env:$($entry.Key)" -Value ([string]$entry.Value)
+    }
+}
 $clipiaRoot = [string](Get-RequiredConfigValue -Config $config -Name 'ClipiaRoot')
 $tracoRoot = [string](Get-RequiredConfigValue -Config $config -Name 'TracoRoot')
 $statusRoot = [string](Get-RequiredConfigValue -Config $config -Name 'StatusPageRoot')
@@ -25,6 +30,11 @@ switch ($TaskName) {
         & (Join-Path $PSScriptRoot 'run-data-services.ps1') -SecretsPath $resolvedSecrets -DistroName $distro
     }
     'Clipia-API' {
+        foreach ($key in @('JWT_SECRET', 'CORS_ORIGINS', 'METRICS_TOKEN', 'FRONTEND_URL', 'BACKEND_URL', 'TRUSTED_HOSTS')) {
+            $item = Get-Item -Path "env:$key" -ErrorAction SilentlyContinue
+            $value = if ($item) { [string]$item.Value } else { '' }
+            [void](Assert-NotPlaceholder -Value $value -Name $key)
+        }
         & (Join-Path $clipiaRoot 'scripts\_run-backend.ps1') -Root $clipiaRoot
     }
     'Clipia-Control' {

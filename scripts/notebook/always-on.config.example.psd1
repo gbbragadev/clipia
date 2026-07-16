@@ -66,6 +66,13 @@
         ALERT_WHATSAPP_NUMBER = '5545998296112'
     }
 
+    TaskEnvironment = @{
+        StatusPage = @{
+            APP_PASSWORD = 'CHANGE_ME_STATUS_PASSWORD'
+            JWT_SECRET = 'CHANGE_ME_DIFFERENT_STATUS_JWT_AT_LEAST_32_CHARS'
+        }
+    }
+
     Smoke = @{
         ClipiaDeepUrl = 'http://127.0.0.1:8005/health/deep'
         TracoLandingUrl = 'http://127.0.0.1:3011/'

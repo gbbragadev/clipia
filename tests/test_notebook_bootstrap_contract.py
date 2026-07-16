@@ -89,6 +89,7 @@ def test_private_runtime_paths_are_explicit_and_outside_repositories() -> None:
     assert "-ResultPath $restoreResult" in service_runner
     assert "-PythonPath $python" in service_runner
     assert "TRACO_WEB_DATABASE_URL" in service_runner
+    assert "TaskEnvironment" in service_runner
     assert "-Mode StartRestore" in service_runner and "-Mode StopRestore" in service_runner
 
     for script in ("_run-backend.ps1", "_run-worker.ps1", "_run-frontend.ps1"):
