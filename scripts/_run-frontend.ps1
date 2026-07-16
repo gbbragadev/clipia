@@ -5,7 +5,12 @@ param(
 $ErrorActionPreference = "Continue"
 $frontendRoot = Join-Path $Root "frontend"
 $pointer = Join-Path $Root "storage\frontend-active-build.txt"
-$logPath = Join-Path $Root "storage\frontend.log"
+$runtimeRoot = if ($env:SERVICE_RUNTIME_DIR) {
+    Join-Path $env:SERVICE_RUNTIME_DIR "clipia"
+} else {
+    Join-Path $Root "storage"
+}
+$logPath = Join-Path $runtimeRoot "frontend.log"
 New-Item -ItemType Directory -Path (Split-Path -Parent $logPath) -Force | Out-Null
 Set-Location $frontendRoot
 

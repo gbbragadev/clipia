@@ -31,6 +31,7 @@ from app.worker.execution_routing import (
     build_execution_routing_dependencies,
     execution_queue,
 )
+from app.worker.notebook_admission import enforce_notebook_render_admission
 
 logger = logging.getLogger(__name__)
 
@@ -2071,8 +2072,9 @@ def task_fetch_media(self, data: dict, job_id: str, template_id: str = "stock_na
         _retry_or_fail(self, job_id, e, f"Media fetch failed: {e}", [10, 30, 60])
 
 
-@celery_app.task(name="compose_video", bind=True, soft_time_limit=480, time_limit=540)
+@celery_app.task(name="compose_video", bind=True, soft_time_limit=480, time_limit=540, max_retries=None)
 def task_compose_video(self, data: dict, job_id: str, template_id: str = "stock_narration") -> str:
+    enforce_notebook_render_admission(self)
     try:
         if data.get("cancelled") or _check_cancelled(job_id):
             return ""
@@ -2384,7 +2386,7 @@ def task_finalize(self, video_path: str, job_id: str) -> str:
             prepared_thumbnail.unlink(missing_ok=True)
 
 
-@celery_app.task(name="rerender_video", bind=True, soft_time_limit=300, time_limit=360)
+@celery_app.task(name="rerender_video", bind=True, soft_time_limit=300, time_limit=360, max_retries=None)
 def task_rerender_video(
     self,
     job_id: str,
@@ -2397,6 +2399,7 @@ def task_rerender_video(
     Hybrid engine: Remotion (fiel ao preview) by default, FFmpeg+NVENC as fallback
     via settings.RENDER_ENGINE. Runs in background — user never waits.
     """
+    enforce_notebook_render_admission(self)
     operation_output_path: str | None = None
     effective_task_id = broker_task_id or getattr(getattr(self, "request", None), "id", None)
     if dispatch_id is None:

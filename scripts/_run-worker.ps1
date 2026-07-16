@@ -43,7 +43,11 @@ foreach ($key in $keys) {
 
 $env:WORKER_EXECUTION_TARGET = $ExecutionTarget
 $root = Split-Path -Parent $PSScriptRoot
-$storage = Join-Path $root 'storage'
+$storage = if ($env:SERVICE_RUNTIME_DIR) {
+    Join-Path $env:SERVICE_RUNTIME_DIR 'clipia'
+} else {
+    Join-Path $root 'storage'
+}
 $python = Join-Path $root '.venv312\Scripts\python.exe'
 $queueLogName = $Queue.Replace('.', '-')
 $workerLog = Join-Path $storage "worker-$queueLogName.log"

@@ -1,0 +1,110 @@
+[CmdletBinding(SupportsShouldProcess = $true)]
+param(
+    [Parameter(Mandatory = $true)][string]$SecretsPath,
+    [switch]$AllowRenderTest
+)
+
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'common.ps1')
+$repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+$resolvedSecrets = Assert-SecretsOutsideRepository -SecretsPath $SecretsPath -RepositoryRoots @($repositoryRoot)
+$config = Import-PowerShellDataFile -LiteralPath $resolvedSecrets
+$smoke = $config.Smoke
+if ($smoke -isnot [hashtable]) { throw 'Secao Smoke obrigatoria no PSD1 privado.' }
+$serviceAccount = [string](Get-RequiredConfigValue -Config $config -Name 'ServiceAccount')
+$taskPrefix = if ($config.TaskPrefix) { [string]$config.TaskPrefix } else { 'AlwaysOn' }
+$results = [System.Collections.Generic.List[object]]::new()
+
+function Add-Result([string]$Name, [bool]$Passed, [string]$Detail) {
+    $results.Add([ordered]@{ name = $Name; passed = $Passed; detail = $Detail })
+}
+
+function Test-Http {
+    param(
+        [string]$Name,
+        [string]$Url,
+        [int]$ExpectedStatus = 200,
+        [string]$ExpectedBodyValue
+    )
+    try {
+        $response = Invoke-WebRequest -UseBasicParsing -Uri $Url -TimeoutSec 15 -MaximumRedirection 0 -ErrorAction Stop
+        $passed = $response.StatusCode -eq $ExpectedStatus
+        if ($passed -and $ExpectedBodyValue) {
+            $payload = $response.Content | ConvertFrom-Json -ErrorAction Stop
+            $passed = $payload.status -eq $ExpectedBodyValue
+        }
+        Add-Result $Name $passed $(if ($passed) { 'ok' } else { 'unexpected-response' })
+    } catch {
+        $status = 0
+        if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode }
+        $passed = $status -eq $ExpectedStatus
+        Add-Result $Name $passed $(if ($passed) { 'ok' } else { 'request-failed' })
+    }
+}
+
+$requiredTasks = @('Data', 'Clipia-API', 'Clipia-Control', 'Clipia-RenderNotebook', 'Clipia-Frontend', 'Traco-Stack', 'StatusPage', 'Ops-Companion', 'Cloudflared')
+foreach ($name in $requiredTasks) {
+    $task = Get-ScheduledTask -TaskName "$taskPrefix-$name" -ErrorAction SilentlyContinue
+    $valid = $null -ne $task -and $task.State -ne 'Disabled' -and
+        $task.Principal.UserId -match [regex]::Escape($serviceAccount) -and $task.Principal.LogonType -eq 'Password'
+    Add-Result "task-$name" $valid $(if ($valid) { 'startup-no-login' } else { 'missing-or-wrong-principal' })
+}
+
+Test-Http -Name 'clipia-deep' -Url ([string]$smoke.ClipiaDeepUrl) -ExpectedStatus 200 -ExpectedBodyValue 'healthy'
+Test-Http -Name 'traco-landing' -Url ([string]$smoke.TracoLandingUrl) -ExpectedStatus 200
+Test-Http -Name 'traco-app' -Url ([string]$smoke.TracoAppUrl) -ExpectedStatus 200
+Test-Http -Name 'traco-deep' -Url ([string]$smoke.TracoDeepUrl) -ExpectedStatus 200 -ExpectedBodyValue 'healthy'
+Test-Http -Name 'status-page' -Url ([string]$smoke.StatusHealthUrl) -ExpectedStatus 200 -ExpectedBodyValue 'ok'
+Test-Http -Name 'desktop-fallback' -Url ([string]$smoke.DesktopFallbackUrl) -ExpectedStatus 200 -ExpectedBodyValue 'healthy'
+Test-Http -Name 'backup-and-restore-age' -Url ([string]$smoke.BackupHealthUrl) -ExpectedStatus 200 -ExpectedBodyValue 'healthy'
+Test-Http -Name 'disk-companion' -Url ([string]$smoke.DiskHealthUrl) -ExpectedStatus 200 -ExpectedBodyValue 'healthy'
+
+try {
+    $kindle = Invoke-WebRequest -UseBasicParsing -Uri ([string]$smoke.LocalKindleUrl) -TimeoutSec 10
+    $forbidden = @('http://', 'https://', '127.0.0.1', '100.64.', 'token', '/api/', 'raw-error') |
+        Where-Object { $kindle.Content.Contains($_) }
+    Add-Result 'kindle-local' ($kindle.StatusCode -eq 200 -and $forbidden.Count -eq 0) `
+        $(if ($forbidden.Count -eq 0) { 'ok' } else { 'forbidden-content' })
+} catch {
+    Add-Result 'kindle-local' $false 'request-failed'
+}
+
+$PublicStatusUrl = ([string]$smoke.PublicStatusUrl).TrimEnd('/')
+Test-Http -Name 'kindle-public-denied' -Url "$PublicStatusUrl/kindle" -ExpectedStatus 404
+foreach ($external in @($smoke.ExternalUrls)) {
+    Test-Http -Name ("external-" + [string]$external.Name) -Url ([string]$external.Url) -ExpectedStatus 200
+}
+
+$systemDrive = Get-PSDrive -Name ([IO.Path]::GetPathRoot($repositoryRoot).TrimEnd('\').TrimEnd(':'))
+$reserveOk = $systemDrive.Free -ge 150GB
+Add-Result 'disk-reserve' $reserveOk $(if ($reserveOk) { 'ok' } else { 'below-150-gib' })
+
+if ($smoke.LoginUrl -and $smoke.SmokeUserEmail -and $smoke.SmokeUserPassword) {
+    try {
+        $body = @{ email = [string]$smoke.SmokeUserEmail; password = [string]$smoke.SmokeUserPassword } | ConvertTo-Json
+        $login = Invoke-WebRequest -UseBasicParsing -Uri ([string]$smoke.LoginUrl) -Method Post `
+            -ContentType 'application/json' -Body $body -TimeoutSec 15
+        Add-Result 'clipia-login' ($login.StatusCode -eq 200) $(if ($login.StatusCode -eq 200) { 'ok' } else { 'rejected' })
+    } catch { Add-Result 'clipia-login' $false 'request-failed' }
+} else {
+    Add-Result 'clipia-login' $false 'credentials-not-configured'
+}
+
+if ($AllowRenderTest) {
+    $renderScript = [string](Get-RequiredConfigValue -Config $smoke -Name 'RenderSmokeScript')
+    $credentialPath = [string](Get-RequiredConfigValue -Config $smoke -Name 'RenderCredentialPath')
+    if ($PSCmdlet.ShouldProcess('Clipia CPU smoke render', 'Executar render que pode consumir credito de teste')) {
+        & $renderScript -CredentialPath $credentialPath -ExecutionTarget notebook -SmallFixture
+        Add-Result 'render-notebook' ($LASTEXITCODE -eq 0) $(if ($LASTEXITCODE -eq 0) { 'ok' } else { 'failed' })
+    }
+} else {
+    Add-Result 'render-notebook' $true 'skipped-read-only'
+}
+
+$passed = @($results | Where-Object { -not $_.passed }).Count -eq 0
+[ordered]@{
+    status = if ($passed) { 'passed' } else { 'failed' }
+    checked_at = (Get-Date).ToUniversalTime().ToString('o')
+    results = $results
+} | ConvertTo-Json -Depth 5
+if (-not $passed) { exit 1 }

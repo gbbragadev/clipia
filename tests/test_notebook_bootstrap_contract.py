@@ -1,0 +1,129 @@
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+NOTEBOOK = ROOT / "scripts" / "notebook"
+
+
+STATE_CHANGING = (
+    "bootstrap-notebook.ps1",
+    "install-startup-tasks.ps1",
+    "configure-storage-share.ps1",
+    "configure-cloudflare.ps1",
+)
+
+
+def read(name: str) -> str:
+    return (NOTEBOOK / name).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("name", STATE_CHANGING)
+def test_mutating_entrypoints_are_admin_whatif_and_secret_file_driven(name: str) -> None:
+    source = read(name)
+    assert "[CmdletBinding(SupportsShouldProcess = $true)]" in source
+    assert "Test-Administrator" in source
+    assert "$PSCmdlet.ShouldProcess" in source
+    assert "Import-PowerShellDataFile" in source
+    assert "Assert-SecretsOutsideRepository" in source
+
+
+def test_bootstrap_is_per_user_noninteractive_and_ac_only() -> None:
+    source = read("bootstrap-notebook.ps1")
+    assert "memory=6GB" in source
+    assert "processors=4" in source
+    assert "wsl.exe --import" in source
+    assert "Start-Process" in source and "-Credential" in source
+    assert "systemd=true" in source
+    assert "docker-ce" in source and "docker-compose-plugin" in source
+    assert "standby-timeout-ac" in source
+    assert "SUB_BUTTONS" in source and "LIDACTION" in source
+    assert "standby-timeout-dc" not in source.lower()
+    assert "setdcvalueindex" not in source.lower()
+    assert not re.search(r"Set-ItemProperty[^\n]+AutoAdminLogon", source, re.IGNORECASE)
+    assert "DefaultPassword" not in source
+    assert "SERVICE_RUNTIME_DIR" in source
+    assert "(OI)(CI)(RX)" in source
+    assert "(OI)(CI)(M)" in source
+    assert "*S-1-5-32-544:(F)" in source
+
+
+def test_startup_tasks_run_without_login_and_restart() -> None:
+    source = read("install-startup-tasks.ps1")
+    assert "New-ScheduledTaskTrigger -AtStartup" in source
+    assert "TASK_LOGON_PASSWORD" in source
+    assert "RestartCount" in source and "RestartInterval" in source
+    for task in ("Clipia-Control", "Clipia-RenderNotebook", "Traco-Stack", "StatusPage", "Ops-Companion"):
+        assert task in source
+
+
+def test_smb_is_media_only_with_tailscale_firewall_scope() -> None:
+    source = read("configure-storage-share.ps1")
+    assert "100.64.0.0/10" in source
+    assert "LocalPort 445" in source
+    assert "ClipiaMedia" in source
+    assert "Assert-MediaPath" in source
+    assert "RuntimeDataRoot" in source
+    assert "ClipiaRoot" not in source
+    assert "New-SmbShare" in source
+    assert "-FullAccess $sharePrincipal" in source
+    assert "-FullAccess 'Everyone'" not in source
+    assert "0.0.0.0/0" not in source
+
+
+def test_private_runtime_paths_are_explicit_and_outside_repositories() -> None:
+    data_runner = read("run-data-services.ps1")
+    service_runner = read("run-service-task.ps1")
+    assert "StatusPageRoot" in data_runner
+    assert "Assert-SecretsOutsideRepository -SecretsPath $dockerEnvPath" in data_runner
+    assert "-BackupRoot $backupRoot" in service_runner
+    assert "StatusDatabasePath" in service_runner
+    assert "RestoreResultPath" in service_runner
+    assert "-ResultPath $restoreResult" in service_runner
+    assert "-PythonPath $python" in service_runner
+
+    for script in ("_run-backend.ps1", "_run-worker.ps1", "_run-frontend.ps1"):
+        assert "SERVICE_RUNTIME_DIR" in (ROOT / "scripts" / script).read_text(encoding="utf-8")
+
+
+def test_cloudflare_denies_kindle_before_status_catchall() -> None:
+    source = read("configure-cloudflare.ps1")
+    deny = source.index("path: /kindle*")
+    status = source.index("service: http://127.0.0.1:8000")
+    assert deny < status
+    assert "http_status:404" in source
+    for forbidden in (":5432", ":5435", ":6379", ":6382", ":8010", ":8090", ":445"):
+        assert forbidden not in source
+
+
+def test_data_services_are_loopback_only() -> None:
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert '"127.0.0.1:5435:5432"' in compose
+    assert '"127.0.0.1:6382:6379"' in compose
+    assert '"5435:5432"' not in compose.replace('"127.0.0.1:5435:5432"', "")
+    assert '"6382:6379"' not in compose.replace('"127.0.0.1:6382:6379"', "")
+
+
+def test_smoke_is_read_only_by_default_and_public_kindle_is_negative() -> None:
+    source = read("smoke-always-on.ps1")
+    assert "[switch]$AllowRenderTest" in source
+    assert "if ($AllowRenderTest)" in source
+    assert "$PSCmdlet.ShouldProcess" in source
+    assert "PublicStatusUrl" in source and "/kindle" in source
+    assert "ExpectedStatus 404" in source
+    assert "150GB" in source
+
+
+def test_scripts_do_not_contain_secret_values_or_public_database_routes() -> None:
+    sources = "\n".join(path.read_text(encoding="utf-8") for path in NOTEBOOK.glob("*.ps1"))
+    patterns = (
+        r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
+        r"ghp_[A-Za-z0-9]{20,}",
+        r"sk-[A-Za-z0-9]{20,}",
+        r"AIza[A-Za-z0-9_-]{30,}",
+    )
+    for pattern in patterns:
+        assert not re.search(pattern, sources)

@@ -5,16 +5,16 @@ services:
   postgres:
     image: postgres:16-alpine
     environment:
-      POSTGRES_USER: clipia
-      POSTGRES_PASSWORD: clipia_dev
-      POSTGRES_DB: clipia
+      POSTGRES_USER: ${CLIPIA_POSTGRES_USER:-clipia}
+      POSTGRES_PASSWORD: ${CLIPIA_POSTGRES_PASSWORD:-clipia_dev}
+      POSTGRES_DB: ${CLIPIA_POSTGRES_DB:-clipia}
     ports:
-      - "5435:5432"
+      - "127.0.0.1:5435:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U clipia"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 3s
       retries: 5
@@ -23,7 +23,7 @@ services:
     image: redis:7-alpine
     command: redis-server --appendonly yes --appendfsync everysec
     ports:
-      - "6382:6379"
+      - "127.0.0.1:6382:6379"
     volumes:
       - redisdata:/data
     restart: unless-stopped
@@ -37,7 +37,7 @@ services:
     profiles: ["prod"]
     build: .
     ports:
-      - "8005:8005"
+      - "127.0.0.1:8005:8005"
     env_file: .env
     depends_on:
       postgres:
