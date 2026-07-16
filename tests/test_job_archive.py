@@ -284,6 +284,35 @@ class MemoryArchiveRepository:
         self.records[job_id] = record
         return record
 
+    async def invalidate_changed_artifact(
+        self,
+        job_id: uuid.UUID,
+        relative_path: str,
+        token: uuid.UUID,
+        reason: str,
+        detected_at: datetime,
+    ) -> ArchiveRecord:
+        current = self.records[job_id]
+        assert current.lease_token == token
+        assert current.purge_pending_path == relative_path
+        record = replace(
+            current,
+            state="failed",
+            remote_manifest_path=None,
+            manifest=None,
+            uploaded_at=None,
+            verified_at=None,
+            purged_at=None,
+            purged_paths=(),
+            lease_token=None,
+            lease_until=None,
+            purge_pending_path=None,
+            last_error=reason,
+            updated_at=detected_at,
+        )
+        self.records[job_id] = record
+        return record
+
 
 class FrozenClock:
     def __init__(self, now: datetime) -> None:
@@ -473,6 +502,23 @@ async def test_verified_intermediates_purge_after_30_days_but_finals_wait_90_day
 
 
 @pytest.mark.asyncio
+async def test_purge_revalidates_canonical_bytes_and_requires_a_new_archive_version_when_changed() -> None:
+    service, filesystem, repository, _uploader, clock, _events = make_service()
+    first = await service.archive(JOB_ID, artifacts(), application_commit="abc1234")
+    filesystem.files["jobs/4ac/project/timeline.json"] = b'{"clipz":[]}'
+    clock.now = NOW + timedelta(days=30)
+
+    assert await service.purge_eligible(JOB_ID) == ()
+
+    rearchived = await repository.get(JOB_ID)
+    assert rearchived is not None
+    assert rearchived.state == "verified"
+    assert rearchived.remote_manifest_path != first.remote_manifest_path
+    assert rearchived.attempt_count == 2
+    assert filesystem.deleted == []
+
+
+@pytest.mark.asyncio
 async def test_unverified_archive_never_purges_local_files() -> None:
     service, filesystem, _repository, _uploader, clock, _events = make_service(mismatch_path="jobs/4ac/final.mp4")
     await service.archive(JOB_ID, artifacts(), application_commit="abc1234")
@@ -497,6 +543,7 @@ async def test_sqlalchemy_repository_keeps_one_durable_archive_row_per_job(
     )
     db_session.add(job)
     await db_session.commit()
+    job_id = job.id
     events: list[str] = []
     filesystem = MemoryFileSystem({"jobs/durable/final.mp4": b"video"}, events)
     uploader = MemoryUploader(filesystem)
@@ -511,16 +558,17 @@ async def test_sqlalchemy_repository_keeps_one_durable_archive_row_per_job(
     )
     artifact = ArchiveArtifact("jobs/durable/final.mp4", "final")
 
-    first = await service.archive(job.id, (artifact,), application_commit="abc1234")
-    second = await service.archive(job.id, (artifact,), application_commit="abc1234")
+    first = await service.archive(job_id, (artifact,), application_commit="abc1234")
+    second = await service.archive(job_id, (artifact,), application_commit="abc1234")
 
-    rows = (await db_session.execute(sa.select(JobArchive).where(JobArchive.job_id == job.id))).scalars().all()
+    assert db_session.in_transaction() is False
+    rows = (await db_session.execute(sa.select(JobArchive).where(JobArchive.job_id == job_id))).scalars().all()
     assert first.state == "verified"
     assert second.state == "verified"
     assert second.attempt_count == 1
     assert len(rows) == 1
     assert rows[0].manifest is not None
-    assert rows[0].remote_manifest_path == f"clipia-archive/{job.id}/20260716T120000Z/manifest.json"
+    assert rows[0].remote_manifest_path == f"clipia-archive/{job_id}/20260716T120000Z/manifest.json"
 
 
 def test_job_archive_model_enforces_one_row_per_job_and_supported_states() -> None:
@@ -728,8 +776,73 @@ async def test_sqlalchemy_archive_claim_serializes_publishers_without_incrementi
         second_repository = SqlAlchemyJobArchiveRepository(second_session)
         first = await first_repository.claim_archive(job_id, token_one, NOW, NOW + timedelta(hours=1))
         second = await second_repository.claim_archive(job_id, token_two, NOW, NOW + timedelta(hours=1))
+        assert second_session.in_transaction() is False
 
     assert first.acquired is True
     assert second.acquired is False
     assert second.record.attempt_count == 1
     assert second.record.lease_token == token_one
+
+
+@pytest.mark.asyncio
+async def test_sqlalchemy_rejected_purge_claim_releases_row_lock_transaction(
+    test_db: dict[str, Any],
+    verified_user: User,
+) -> None:
+    session_factory = test_db["session_factory"]
+    async with session_factory() as setup:
+        job = Job(
+            user_id=verified_user.id,
+            topic="Purge claim lock",
+            style="educational",
+            duration_target=30,
+            status="completed",
+        )
+        setup.add(job)
+        await setup.commit()
+        job_id = job.id
+        setup.add(
+            JobArchive(
+                job_id=job_id,
+                state="verified",
+                verified_at=NOW,
+                remote_manifest_path="archives/job/version/manifest.json",
+                manifest={
+                    "job_id": str(job_id),
+                    "archived_at": "2026-07-16T12:00:00Z",
+                    "application_commit": "abc1234",
+                    "artifacts": [
+                        {
+                            "relative_path": "output/final.mp4",
+                            "retention_class": "final",
+                            "size": 5,
+                            "sha256": "a" * 64,
+                        }
+                    ],
+                },
+                attempt_count=1,
+            )
+        )
+        await setup.commit()
+
+    async with session_factory() as first_session, session_factory() as second_session:
+        first_repository = SqlAlchemyJobArchiveRepository(first_session)
+        second_repository = SqlAlchemyJobArchiveRepository(second_session)
+        first = await first_repository.claim_purge_path(
+            job_id,
+            "output/final.mp4",
+            uuid.uuid4(),
+            NOW,
+            NOW + timedelta(minutes=15),
+        )
+        second = await second_repository.claim_purge_path(
+            job_id,
+            "output/final.mp4",
+            uuid.uuid4(),
+            NOW,
+            NOW + timedelta(minutes=15),
+        )
+
+        assert first.acquired is True
+        assert second.acquired is False
+        assert second_session.in_transaction() is False

@@ -142,6 +142,17 @@ def test_archive_entrypoint_invokes_real_database_lifecycle_and_crypt_verificati
     assert "cryptcheck" in (source + wrapper_source)
 
 
+def test_archive_entrypoint_honors_explicit_or_environment_storage_root() -> None:
+    source = script("archive-completed-jobs.ps1")
+    wrapper_source = (REPO_ROOT / "scripts" / "archive_completed_jobs.py").read_text(encoding="utf-8")
+
+    assert "[string]$StorageRoot" in source
+    assert "$env:STORAGE_DIR" in source
+    assert '"--storage-root"' in source
+    assert '"--storage-root"' in wrapper_source
+    assert "Path(settings.STORAGE_DIR)" in wrapper_source
+
+
 def test_recursive_local_rotation_is_contained_versioned_and_same_version_verified() -> None:
     source = script("backup-services.ps1")
     remove_index = source.index("Remove-Item")
@@ -203,6 +214,55 @@ def test_backup_verifies_same_version_and_backfills_weekly_and_monthly_buckets()
     assert ".period-verified.json" in source
     assert ".DayOfWeek -eq" not in source
     assert ".Day -eq 1" not in source
+
+
+def test_remote_rotation_counts_only_versions_with_matching_verified_markers() -> None:
+    source = script("backup-services.ps1")
+    rotation = source[source.index("function Remove-OldRemoteVersions") : source.index("$resolvedBackupRoot")]
+
+    assert "Test-RemoteDailyMarker" in rotation
+    assert "Test-RemotePeriodMarker" in rotation
+    assert rotation.index("Test-Remote") < rotation.index("Select-Object -Skip $Keep")
+    assert '-MarkerKind "daily"' in source
+    assert '-MarkerKind "weekly"' in source
+    assert '-MarkerKind "monthly"' in source
+
+
+def test_backup_always_contains_a_concrete_restorable_sample_project() -> None:
+    source = script("backup-services.ps1")
+    fixture = REPO_ROOT / "scripts" / "fixtures" / "restore-sample-project"
+
+    assert fixture.is_dir()
+    assert any(path.is_file() for path in fixture.rglob("*"))
+    assert "fixtures\\restore-sample-project" in source
+    assert "Sample project source does not exist" in source
+    assert "Sample project source is empty" in source
+    assert "sample-project" in source and "Copy-Item" in source
+
+
+@pytest.mark.skipif(shutil.which("powershell") is None, reason="PowerShell unavailable")
+def test_weekly_backup_bucket_uses_iso_week_year_at_calendar_boundaries() -> None:
+    path = REPO_ROOT / "scripts" / "backup-services.ps1"
+    escaped_path = str(path).replace("'", "''")
+    command = (
+        "$ErrorActionPreference='Stop'; $tokens=$null; $errors=$null; "
+        f"$ast=[System.Management.Automation.Language.Parser]::ParseFile('{escaped_path}',[ref]$tokens,[ref]$errors); "
+        "$names=@('Get-IsoWeekYear','Get-WeekPeriod'); foreach($name in $names){ "
+        "$node=$ast.Find({param($item) $item -is [System.Management.Automation.Language.FunctionDefinitionAst] "
+        '-and $item.Name -eq $name},$true); if($null -eq $node){throw "missing $name"}; '
+        "Invoke-Expression $node.Extent.Text }; "
+        "Get-WeekPeriod -Date ([datetime]'2021-01-01'); Get-WeekPeriod -Date ([datetime]'2018-12-31')"
+    )
+    completed = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", command],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.splitlines() == ["2020-W53", "2019-W01"]
 
 
 def test_restore_requires_exact_sqlite_quick_check_ok() -> None:

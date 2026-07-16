@@ -17,7 +17,7 @@ if ([string]::IsNullOrWhiteSpace($BackupRoot)) {
     $BackupRoot = Join-Path $root "storage\service-backups"
 }
 if ([string]::IsNullOrWhiteSpace($SampleProjectPath)) {
-    $SampleProjectPath = Join-Path $root "storage\restore-sample-project"
+    $SampleProjectPath = Join-Path $PSScriptRoot "fixtures\restore-sample-project"
 }
 $isDryRun = $DryRun -or $WhatIfPreference
 $startedAt = (Get-Date).ToUniversalTime()
@@ -53,6 +53,13 @@ if (-not (Test-Path -LiteralPath $StatusDatabasePath -PathType Leaf)) {
 }
 if ($LocalRetention -lt 3) {
     throw "LocalRetention cannot be less than the required three newest verified backups"
+}
+if (-not (Test-Path -LiteralPath $SampleProjectPath -PathType Container)) {
+    throw "Sample project source does not exist: $SampleProjectPath"
+}
+$sampleProjectFiles = @(Get-ChildItem -LiteralPath $SampleProjectPath -File -Recurse)
+if ($sampleProjectFiles.Count -eq 0) {
+    throw "Sample project source is empty: $SampleProjectPath"
 }
 
 function Invoke-Rclone {
@@ -100,16 +107,32 @@ function Get-VerifiedMarker {
     return $marker
 }
 
+function Get-IsoWeekYear {
+    param([datetime]$Date)
+
+    $isoDay = [int]$Date.DayOfWeek
+    if ($isoDay -eq 0) {
+        $isoDay = 7
+    }
+    return ($Date.AddDays(4 - $isoDay)).Year
+}
+
 function Get-WeekPeriod {
     param([datetime]$Date)
 
+    $isoDay = [int]$Date.DayOfWeek
+    if ($isoDay -eq 0) {
+        $isoDay = 7
+    }
+    $isoThursday = $Date.AddDays(4 - $isoDay)
     $calendar = [System.Globalization.CultureInfo]::InvariantCulture.Calendar
     $week = $calendar.GetWeekOfYear(
-        $Date,
+        $isoThursday,
         [System.Globalization.CalendarWeekRule]::FirstFourDayWeek,
         [System.DayOfWeek]::Monday
     )
-    return "{0}-W{1:D2}" -f $Date.Year, $week
+    $weekYear = Get-IsoWeekYear -Date $Date
+    return "{0}-W{1:D2}" -f $weekYear, $week
 }
 
 function Get-MonthPeriod {
@@ -131,6 +154,22 @@ function Test-RemotePeriodMarker {
         return $false
     }
     return $periodMarker.period -eq $ExpectedPeriod -and $periodMarker.remote_path -eq $Destination
+}
+
+function Test-RemoteDailyMarker {
+    param([string]$Destination, [string]$ExpectedVersion)
+
+    $markerJson = (& rclone cat "$Destination/.offsite-verified.json" 2>$null | Out-String)
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($markerJson)) {
+        return $false
+    }
+    try {
+        $dailyMarker = $markerJson | ConvertFrom-Json
+    }
+    catch {
+        return $false
+    }
+    return $dailyMarker.version -eq $ExpectedVersion -and $dailyMarker.remote_path -eq $Destination
 }
 
 function Ensure-PeriodBackup {
@@ -174,17 +213,34 @@ function Ensure-PeriodBackup {
 }
 
 function Remove-OldRemoteVersions {
-    param([string]$BucketRoot, [int]$Keep, [string]$VersionPattern)
+    param(
+        [string]$BucketRoot,
+        [int]$Keep,
+        [string]$VersionPattern,
+        [ValidateSet("daily", "weekly", "monthly")]
+        [string]$MarkerKind
+    )
 
     Invoke-Rclone "mkdir" $BucketRoot
-    $versions = @(rclone lsf $BucketRoot "--dirs-only") |
+    $listedVersions = @(rclone lsf $BucketRoot "--dirs-only") |
         ForEach-Object { $_.TrimEnd('/') } |
-        Where-Object { $_ -match $VersionPattern } |
-        Sort-Object -Descending
+        Where-Object { $_ -match $VersionPattern }
     if ($LASTEXITCODE -ne 0) {
         throw "Unable to list remote backup versions under $BucketRoot"
     }
-    foreach ($oldVersion in ($versions | Select-Object -Skip $Keep)) {
+    $verifiedVersions = foreach ($version in $listedVersions) {
+        $destination = "$BucketRoot/$version"
+        $verified = switch ($MarkerKind) {
+            "daily" { Test-RemoteDailyMarker -Destination $destination -ExpectedVersion $version }
+            "weekly" { Test-RemotePeriodMarker -Destination $destination -ExpectedPeriod $version.Substring(0, 8) }
+            "monthly" { Test-RemotePeriodMarker -Destination $destination -ExpectedPeriod $version.Substring(0, 7) }
+        }
+        if ($verified) {
+            $version
+        }
+    }
+    $verifiedVersions = @($verifiedVersions | Sort-Object -Descending)
+    foreach ($oldVersion in ($verifiedVersions | Select-Object -Skip $Keep)) {
         $target = "$BucketRoot/$oldVersion"
         if ($PSCmdlet.ShouldProcess($target, "remove expired versioned remote backup")) {
             Invoke-Rclone "purge" $target
@@ -233,8 +289,11 @@ foreach ($configurationFile in $configurationFiles) {
         Copy-Item -LiteralPath $configurationFile -Destination $configurationDirectory
     }
 }
-if (Test-Path -LiteralPath $SampleProjectPath -PathType Container) {
-    Copy-Item -LiteralPath $SampleProjectPath -Destination (Join-Path $versionDirectory "sample-project") -Recurse
+Copy-Item -LiteralPath $SampleProjectPath -Destination (Join-Path $versionDirectory "sample-project") -Recurse
+$sampleProjectBackup = Join-Path $versionDirectory "sample-project"
+if (-not (Test-Path -LiteralPath $sampleProjectBackup -PathType Container) -or
+    @(Get-ChildItem -LiteralPath $sampleProjectBackup -File -Recurse).Count -eq 0) {
+    throw "Sample project backup is missing or empty: $sampleProjectBackup"
 }
 
 $remoteRoot = "$($cryptRemote.TrimEnd('/'))/service-backups"
@@ -261,9 +320,9 @@ $monthPeriod = Get-MonthPeriod -Date $startedAt
 Ensure-PeriodBackup -BucketRoot "$remoteRoot/weekly" -Period $weekPeriod -LocalVersion $versionDirectory -CurrentVersion $versionId
 Ensure-PeriodBackup -BucketRoot "$remoteRoot/monthly" -Period $monthPeriod -LocalVersion $versionDirectory -CurrentVersion $versionId
 
-Remove-OldRemoteVersions -BucketRoot $dailyRemoteRoot -Keep $DailyRetention -VersionPattern '^\d{8}T\d{6}Z$'
-Remove-OldRemoteVersions -BucketRoot "$remoteRoot/weekly" -Keep $WeeklyRetention -VersionPattern '^\d{4}-W\d{2}-\d{8}T\d{6}Z$'
-Remove-OldRemoteVersions -BucketRoot "$remoteRoot/monthly" -Keep $MonthlyRetention -VersionPattern '^\d{4}-\d{2}-\d{8}T\d{6}Z$'
+Remove-OldRemoteVersions -BucketRoot $dailyRemoteRoot -Keep $DailyRetention -VersionPattern '^\d{8}T\d{6}Z$' -MarkerKind "daily"
+Remove-OldRemoteVersions -BucketRoot "$remoteRoot/weekly" -Keep $WeeklyRetention -VersionPattern '^\d{4}-W\d{2}-\d{8}T\d{6}Z$' -MarkerKind "weekly"
+Remove-OldRemoteVersions -BucketRoot "$remoteRoot/monthly" -Keep $MonthlyRetention -VersionPattern '^\d{4}-\d{2}-\d{8}T\d{6}Z$' -MarkerKind "monthly"
 
 $verifiedLocalVersions = @(
     Get-ChildItem -LiteralPath $resolvedBackupRoot -Directory |

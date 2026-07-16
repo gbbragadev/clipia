@@ -945,7 +945,6 @@ async def _cleanup_old_jobs_async() -> dict[str, int]:
 
     now = datetime.now(timezone.utc)
     failed_cutoff = now - timedelta(days=7)
-    completed_cutoff = now - timedelta(days=30)
 
     total_reclaimed = 0
     removed_jobs = 0
@@ -955,8 +954,7 @@ async def _cleanup_old_jobs_async() -> dict[str, int]:
         result = await session.execute(
             select(Job).where(
                 # "error" = rerender/export que falhou; sem ele aqui os arquivos ficavam orfaos p/ sempre
-                ((Job.status.in_(("failed", "error"))) & (Job.created_at <= failed_cutoff))
-                | ((Job.status.in_(("completed", "editable"))) & (Job.created_at <= completed_cutoff))
+                (Job.status.in_(("failed", "error"))) & (Job.created_at <= failed_cutoff)
             )
         )
         jobs = result.scalars().all()

@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.db.models import Job, JobArchive
 from app.services import job_archive
+from scripts import archive_completed_jobs
 
 
 def test_concrete_archive_adapters_exist_for_operational_wrapper() -> None:
@@ -93,3 +98,21 @@ def test_rooted_filesystem_rejects_paths_outside_storage(tmp_path: Path) -> None
 
     with pytest.raises(job_archive.InvalidArchivePath):
         filesystem.resolve("../outside.txt")
+
+
+@pytest.mark.asyncio
+async def test_archive_runner_limit_excludes_terminal_rows_before_selecting_oldest_jobs(
+    db_session: AsyncSession,
+    job_factory,
+) -> None:
+    terminal = await job_factory(status="completed")
+    unarchived = await job_factory(status="completed")
+    now = datetime.now(timezone.utc)
+    await db_session.execute(update(Job).where(Job.id == terminal.id).values(created_at=now - timedelta(days=10)))
+    await db_session.execute(update(Job).where(Job.id == unarchived.id).values(created_at=now - timedelta(days=1)))
+    db_session.add(JobArchive(job_id=terminal.id, state="verified", verified_at=now, attempt_count=1))
+    await db_session.commit()
+
+    candidates = await archive_completed_jobs.load_archive_candidates(db_session, limit=1)
+
+    assert [job.id for job in candidates] == [unarchived.id]

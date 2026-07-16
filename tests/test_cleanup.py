@@ -22,7 +22,7 @@ def _write_file(path: Path, size: int) -> None:
 
 
 @pytest.mark.asyncio
-async def test_cleanup_old_jobs_removes_expired_files_and_clears_video_url(
+async def test_cleanup_old_jobs_never_purges_unverified_completed_or_editable_files(
     test_db,
     db_session,
     job_factory,
@@ -31,10 +31,12 @@ async def test_cleanup_old_jobs_removes_expired_files_and_clears_video_url(
     monkeypatch.setattr(db_engine, "worker_session", test_db["session_factory"])
 
     completed_job = await job_factory(status="completed")
+    editable_job = await job_factory(status="editable")
     failed_job = await job_factory(status="failed")
     recent_job = await job_factory(status="completed")
 
-    old_completed = datetime.now(timezone.utc) - timedelta(days=31)
+    old_completed = datetime.now(timezone.utc) - timedelta(days=91)
+    old_editable = datetime.now(timezone.utc) - timedelta(days=31)
     old_failed = datetime.now(timezone.utc) - timedelta(days=8)
     recent_created = datetime.now(timezone.utc) - timedelta(days=2)
 
@@ -43,38 +45,51 @@ async def test_cleanup_old_jobs_removes_expired_files_and_clears_video_url(
         .where(Job.id == completed_job.id)
         .values(created_at=old_completed, video_url=f"/storage/output/{completed_job.id}.mp4")
     )
+    await db_session.execute(
+        update(Job)
+        .where(Job.id == editable_job.id)
+        .values(created_at=old_editable, video_url=f"/storage/output/{editable_job.id}.mp4")
+    )
     await db_session.execute(update(Job).where(Job.id == failed_job.id).values(created_at=old_failed))
     await db_session.execute(update(Job).where(Job.id == recent_job.id).values(created_at=recent_created))
     await db_session.commit()
 
     completed_dir = settings.STORAGE_DIR / "jobs" / str(completed_job.id)
+    editable_dir = settings.STORAGE_DIR / "jobs" / str(editable_job.id)
     failed_dir = settings.STORAGE_DIR / "jobs" / str(failed_job.id)
     recent_dir = settings.STORAGE_DIR / "jobs" / str(recent_job.id)
     completed_output = settings.STORAGE_DIR / "output" / f"{completed_job.id}.mp4"
+    editable_output = settings.STORAGE_DIR / "output" / f"{editable_job.id}.mp4"
     recent_output = settings.STORAGE_DIR / "output" / f"{recent_job.id}.mp4"
 
     _write_file(completed_dir / "asset.bin", 1024 * 1024)
+    _write_file(editable_dir / "timeline.json", 128 * 1024)
     _write_file(failed_dir / "broken.bin", 512 * 1024)
     _write_file(recent_dir / "fresh.bin", 256 * 1024)
     _write_file(completed_output, 2 * 1024 * 1024)
+    _write_file(editable_output, 2 * 1024 * 1024)
     _write_file(recent_output, 2 * 1024 * 1024)
 
     result = await worker_tasks._cleanup_old_jobs_async()
 
     async with test_db["session_factory"]() as fresh_session:
         refreshed_completed = await fresh_session.get(Job, completed_job.id)
+        refreshed_editable = await fresh_session.get(Job, editable_job.id)
         refreshed_failed = await fresh_session.get(Job, failed_job.id)
         refreshed_recent = await fresh_session.get(Job, recent_job.id)
 
-    assert result["removed_jobs"] == 2
-    assert refreshed_completed is not None and refreshed_completed.video_url is None
+    assert result["removed_jobs"] == 1
+    assert refreshed_completed is not None and refreshed_completed.video_url is not None
     assert refreshed_completed.status == "completed"
+    assert refreshed_editable is not None and refreshed_editable.video_url is not None
     assert refreshed_failed is not None and refreshed_failed.video_url is None
     assert refreshed_recent is not None
-    assert completed_dir.exists() is False
+    assert completed_dir.exists() is True
+    assert editable_dir.exists() is True
     assert failed_dir.exists() is False
     assert recent_dir.exists() is True
-    assert completed_output.exists() is False
+    assert completed_output.exists() is True
+    assert editable_output.exists() is True
     assert recent_output.exists() is True
 
 

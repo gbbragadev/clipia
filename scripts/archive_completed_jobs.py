@@ -7,11 +7,12 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.db.engine import worker_session
-from app.db.models import Job
+from app.db.models import Job, JobArchive
 from app.services.job_archive import (
     ArchiveArtifact,
     ArchiveService,
@@ -62,28 +63,54 @@ def _discover_artifacts(
     return tuple(artifacts)
 
 
+async def load_archive_candidates(session: AsyncSession, *, limit: int) -> tuple[Job, ...]:
+    """Select archive work before LIMIT so terminal ledgers cannot starve newer jobs."""
+    result = await session.execute(
+        select(Job)
+        .outerjoin(JobArchive, JobArchive.job_id == Job.id)
+        .where(
+            Job.status.in_(("completed", "editable")),
+            or_(
+                JobArchive.id.is_(None),
+                JobArchive.state.notin_(("verified", "purged")),
+            ),
+        )
+        .order_by(Job.completed_at.asc(), Job.created_at.asc())
+        .limit(limit)
+    )
+    return tuple(result.scalars())
+
+
+async def load_verified_purge_candidates(session: AsyncSession, *, limit: int) -> tuple[Job, ...]:
+    result = await session.execute(
+        select(Job)
+        .join(JobArchive, JobArchive.job_id == Job.id)
+        .where(Job.status.in_(("completed", "editable")), JobArchive.state == "verified")
+        .order_by(JobArchive.verified_at.asc(), Job.created_at.asc())
+        .limit(limit)
+    )
+    return tuple(result.scalars())
+
+
 async def run_completed_job_archives(
     *,
     application_commit: str,
     limit: int,
     skip_purge: bool,
+    storage_root: Path | None = None,
 ) -> dict[str, object]:
     crypt_remote = os.environ.get("RCLONE_CRYPT_REMOTE", "")
     if not crypt_remote:
         raise RuntimeError("RCLONE_CRYPT_REMOTE is required")
-    storage_root = Path(settings.STORAGE_DIR)
-    filesystem = RootedArchiveFileSystem(storage_root)
+    effective_storage_root = storage_root or Path(settings.STORAGE_DIR)
+    filesystem = RootedArchiveFileSystem(effective_storage_root)
     uploader = RcloneCryptUploader(filesystem, crypt_remote)
     outcomes: list[dict[str, object]] = []
 
     async with worker_session() as session:
-        result = await session.execute(
-            select(Job)
-            .where(Job.status.in_(("completed", "editable")))
-            .order_by(Job.completed_at.asc(), Job.created_at.asc())
-            .limit(limit)
-        )
-        for job in result.scalars():
+        archive_candidates = await load_archive_candidates(session, limit=limit)
+        purge_candidates = await load_verified_purge_candidates(session, limit=limit)
+        for job in (*archive_candidates, *purge_candidates):
             repository = SqlAlchemyJobArchiveRepository(session)
             service = ArchiveService(
                 repository=repository,
@@ -134,6 +161,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--application-commit", required=True)
     parser.add_argument("--limit", type=int, default=100)
     parser.add_argument("--skip-purge", action="store_true")
+    parser.add_argument("--storage-root", type=Path)
     return parser.parse_args()
 
 
@@ -146,6 +174,7 @@ def main() -> int:
             application_commit=args.application_commit,
             limit=args.limit,
             skip_purge=args.skip_purge,
+            storage_root=args.storage_root,
         )
     )
     print(json.dumps(result, ensure_ascii=False))

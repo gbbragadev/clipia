@@ -1,0 +1,9 @@
+{
+  "fixture_version": 1,
+  "job_id": "00000000-0000-0000-0000-000000000000",
+  "name": "Clipia restore verification sample",
+  "timeline": {
+    "clips": [],
+    "duration_seconds": 0
+  }
+}

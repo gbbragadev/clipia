@@ -214,6 +214,15 @@ class ArchiveRepository(Protocol):
         purged_at: datetime,
     ) -> ArchiveRecord: ...
 
+    async def invalidate_changed_artifact(
+        self,
+        job_id: uuid.UUID,
+        relative_path: str,
+        token: uuid.UUID,
+        reason: str,
+        detected_at: datetime,
+    ) -> ArchiveRecord: ...
+
 
 class RootedArchiveFileSystem:
     """Filesystem boundary that resolves every artifact inside one immutable root."""
@@ -485,6 +494,33 @@ class ArchiveService:
             retention_eligible.insert(0, cast(str, record.purge_pending_path))
 
         deleted: list[str] = []
+        artifacts_by_path = {artifact.relative_path: artifact for artifact in record.manifest.artifacts}
+        for relative_path in retention_eligible:
+            artifact = artifacts_by_path[relative_path]
+            if record.purge_pending_path == relative_path and not self._filesystem.exists(relative_path):
+                continue
+            mismatch = self._local_mismatch(artifact)
+            if mismatch is None:
+                continue
+            claimed_at = _as_utc(self._clock())
+            token = self._token_factory()
+            claim = await self._repository.claim_purge_path(
+                job_id,
+                relative_path,
+                token,
+                claimed_at,
+                claimed_at + PURGE_LEASE,
+            )
+            if claim.acquired:
+                await self._invalidate_and_rearchive(
+                    job_id,
+                    relative_path,
+                    token,
+                    mismatch,
+                    record,
+                )
+            return ()
+
         all_paths = tuple(artifact.relative_path for artifact in record.manifest.artifacts)
         for relative_path in retention_eligible:
             claimed_at = _as_utc(self._clock())
@@ -499,6 +535,16 @@ class ArchiveService:
             if not claim.acquired:
                 break
             if self._filesystem.exists(relative_path):
+                mismatch = self._local_mismatch(artifacts_by_path[relative_path])
+                if mismatch is not None:
+                    await self._invalidate_and_rearchive(
+                        job_id,
+                        relative_path,
+                        token,
+                        mismatch,
+                        record,
+                    )
+                    break
                 self._filesystem.delete(relative_path)
                 deleted.append(relative_path)
             completed_paths = set(claim.record.purged_paths)
@@ -511,6 +557,43 @@ class ArchiveService:
                 purged_at=_as_utc(self._clock()),
             )
         return tuple(deleted)
+
+    async def _invalidate_and_rearchive(
+        self,
+        job_id: uuid.UUID,
+        relative_path: str,
+        token: uuid.UUID,
+        reason: str,
+        record: ArchiveRecord,
+    ) -> None:
+        manifest = cast(ArchiveManifest, record.manifest)
+        await self._repository.invalidate_changed_artifact(
+            job_id,
+            relative_path,
+            token,
+            reason,
+            _as_utc(self._clock()),
+        )
+        current_artifacts = tuple(
+            ArchiveArtifact(artifact.relative_path, artifact.retention_class)
+            for artifact in manifest.artifacts
+            if self._filesystem.exists(artifact.relative_path)
+        )
+        if current_artifacts:
+            await self.archive(
+                job_id,
+                current_artifacts,
+                application_commit=manifest.application_commit,
+            )
+
+    def _local_mismatch(self, artifact: ArtifactManifest) -> str | None:
+        if not self._filesystem.exists(artifact.relative_path):
+            return f"local artifact changed after verification: missing {artifact.relative_path}"
+        if self._filesystem.size(artifact.relative_path) != artifact.size:
+            return f"local artifact changed after verification: size mismatch for {artifact.relative_path}"
+        if _validate_sha256(self._hash_file(artifact.relative_path)) != artifact.sha256:
+            return f"local artifact changed after verification: SHA-256 mismatch for {artifact.relative_path}"
+        return None
 
     def _build_manifest(
         self,
@@ -598,6 +681,7 @@ class SqlAlchemyJobArchiveRepository:
                     continue
             record = _record_from_row(row)
             if record.state in TERMINAL_ARCHIVE_STATES or _lease_active(record, claimed_at):
+                await self._session.rollback()
                 return ArchiveClaim(False, record)
             row.state = "pending"
             row.attempt_count += 1
@@ -608,7 +692,9 @@ class SqlAlchemyJobArchiveRepository:
             row.updated_at = claimed_at
             return ArchiveClaim(True, await self._commit(row))
         row = await self._require(job_id)
-        return ArchiveClaim(False, _record_from_row(row))
+        record = _record_from_row(row)
+        await self._session.rollback()
+        return ArchiveClaim(False, record)
 
     async def save_prepared(
         self,
@@ -621,6 +707,7 @@ class SqlAlchemyJobArchiveRepository:
         row = await self._owned(job_id, token)
         if row.manifest is not None or row.remote_manifest_path is not None:
             if row.manifest != manifest.as_dict() or row.remote_manifest_path != remote_manifest_path:
+                await self._session.rollback()
                 raise ValueError("archive version was already prepared with different metadata")
         else:
             row.manifest = manifest.as_dict()
@@ -631,6 +718,7 @@ class SqlAlchemyJobArchiveRepository:
     async def save_uploaded(self, job_id: uuid.UUID, token: uuid.UUID, uploaded_at: datetime) -> ArchiveRecord:
         row = await self._owned(job_id, token)
         if row.manifest is None or row.remote_manifest_path is None:
+            await self._session.rollback()
             raise ValueError("archive manifest must be prepared before upload")
         row.state = "uploaded"
         row.uploaded_at = uploaded_at
@@ -656,7 +744,9 @@ class SqlAlchemyJobArchiveRepository:
     ) -> ArchiveRecord:
         row = await self._require(job_id, for_update=True)
         if row.state in TERMINAL_ARCHIVE_STATES:
-            return _record_from_row(row)
+            record = _record_from_row(row)
+            await self._session.rollback()
+            return record
         self._assert_owner(row, token)
         row.state = "failed"
         row.last_error = error
@@ -677,10 +767,13 @@ class SqlAlchemyJobArchiveRepository:
         row = await self._require(job_id, for_update=True)
         record = _record_from_row(row)
         if record.state != "verified" or safe_path in record.purged_paths:
+            await self._session.rollback()
             return ArchiveClaim(False, record)
         if _lease_active(record, claimed_at):
+            await self._session.rollback()
             return ArchiveClaim(False, record)
         if record.purge_pending_path is not None and record.purge_pending_path != safe_path:
+            await self._session.rollback()
             return ArchiveClaim(False, record)
         row.purge_pending_path = safe_path
         row.lease_token = token
@@ -700,6 +793,7 @@ class SqlAlchemyJobArchiveRepository:
         safe_path = _validate_relative_path(relative_path)
         row = await self._owned(job_id, token)
         if row.purge_pending_path != safe_path:
+            await self._session.rollback()
             raise ArchiveLeaseLost("purge intent no longer matches this artifact")
         purged_paths = list(row.purged_paths or [])
         if safe_path not in purged_paths:
@@ -711,6 +805,34 @@ class SqlAlchemyJobArchiveRepository:
         row.lease_token = None
         row.lease_until = None
         row.updated_at = purged_at
+        return await self._commit(row)
+
+    async def invalidate_changed_artifact(
+        self,
+        job_id: uuid.UUID,
+        relative_path: str,
+        token: uuid.UUID,
+        reason: str,
+        detected_at: datetime,
+    ) -> ArchiveRecord:
+        safe_path = _validate_relative_path(relative_path)
+        row = await self._owned(job_id, token)
+        if row.purge_pending_path != safe_path:
+            await self._session.rollback()
+            raise ArchiveLeaseLost("purge intent no longer matches this artifact")
+        previous_remote = row.remote_manifest_path
+        row.state = "failed"
+        row.remote_manifest_path = None
+        row.manifest = None
+        row.uploaded_at = None
+        row.verified_at = None
+        row.purged_at = None
+        row.purged_paths = []
+        row.purge_pending_path = None
+        row.lease_token = None
+        row.lease_until = None
+        row.last_error = f"{reason}; previous verified manifest: {previous_remote}"
+        row.updated_at = detected_at
         return await self._commit(row)
 
     async def _find(self, job_id: uuid.UUID, *, for_update: bool = False) -> JobArchive | None:
@@ -729,8 +851,13 @@ class SqlAlchemyJobArchiveRepository:
     async def _owned(self, job_id: uuid.UUID, token: uuid.UUID) -> JobArchive:
         row = await self._require(job_id, for_update=True)
         if row.state in TERMINAL_ARCHIVE_STATES and row.lease_token is None:
+            await self._session.rollback()
             raise ArchiveLeaseLost("archive is already terminal")
-        self._assert_owner(row, token)
+        try:
+            self._assert_owner(row, token)
+        except ArchiveLeaseLost:
+            await self._session.rollback()
+            raise
         return row
 
     @staticmethod

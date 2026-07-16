@@ -1,6 +1,7 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [string]$PythonPath,
+    [string]$StorageRoot,
     [Int64]$FreeSpaceReserve = 150GB,
     [int]$Limit = 100,
     [switch]$DryRun
@@ -8,14 +9,21 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$storageRoot = Join-Path $root "storage"
+if ([string]::IsNullOrWhiteSpace($StorageRoot)) {
+    $StorageRoot = if (-not [string]::IsNullOrWhiteSpace($env:STORAGE_DIR)) {
+        $env:STORAGE_DIR
+    }
+    else {
+        Join-Path $root "storage"
+    }
+}
 $isDryRun = $DryRun -or $WhatIfPreference
 
 if ($isDryRun) {
     [ordered]@{
         status = "what-if"
         module = "scripts.archive_completed_jobs"
-        storage_root = $storageRoot
+        storage_root = [System.IO.Path]::GetFullPath($StorageRoot)
         reserve_bytes = $FreeSpaceReserve
     } | ConvertTo-Json -Compress
     exit 0
@@ -23,11 +31,11 @@ if ($isDryRun) {
 if ([string]::IsNullOrWhiteSpace($env:RCLONE_CRYPT_REMOTE) -or -not $env:RCLONE_CRYPT_REMOTE.Contains(":")) {
     throw "RCLONE_CRYPT_REMOTE must name a configured rclone crypt remote"
 }
-if (-not (Test-Path -LiteralPath $storageRoot -PathType Container)) {
-    throw "Clipia storage root does not exist: $storageRoot"
+if (-not (Test-Path -LiteralPath $StorageRoot -PathType Container)) {
+    throw "Clipia storage root does not exist: $StorageRoot"
 }
 
-$storagePath = [System.IO.DirectoryInfo](Resolve-Path -LiteralPath $storageRoot).Path
+$storagePath = [System.IO.DirectoryInfo](Resolve-Path -LiteralPath $StorageRoot).Path
 $driveName = $storagePath.Root.Name.TrimEnd("\").TrimEnd(":")
 $drive = Get-PSDrive -Name $driveName -PSProvider FileSystem
 if ($drive.Free -lt $FreeSpaceReserve) {
@@ -48,10 +56,12 @@ $arguments = @(
     "--application-commit",
     $applicationCommit,
     "--limit",
-    $Limit
+    $Limit,
+    "--storage-root",
+    $storagePath.FullName
 )
 
-if ($PSCmdlet.ShouldProcess($storageRoot, "archive completed jobs and purge retention-eligible verified artifacts")) {
+if ($PSCmdlet.ShouldProcess($storagePath.FullName, "archive completed jobs and purge retention-eligible verified artifacts")) {
     Push-Location $root
     try {
         & $PythonPath @arguments
