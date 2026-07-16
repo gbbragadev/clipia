@@ -15,7 +15,7 @@ $repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $resolvedSecrets = Assert-SecretsOutsideRepository -SecretsPath $SecretsPath -RepositoryRoots @($repositoryRoot)
 $config = Import-PowerShellDataFile -LiteralPath $resolvedSecrets
 $serviceAccount = [string](Get-RequiredConfigValue -Config $config -Name 'ServiceAccount')
-$servicePassword = [string](Get-RequiredConfigValue -Config $config -Name 'ServiceAccountPassword')
+$servicePassword = Assert-NotPlaceholder -Value ([string](Get-RequiredConfigValue -Config $config -Name 'ServiceAccountPassword')) -Name 'ServiceAccountPassword'
 $ubuntuRootFs = [string](Get-RequiredConfigValue -Config $config -Name 'UbuntuRootFsPath')
 $wslInstallRoot = [string](Get-RequiredConfigValue -Config $config -Name 'WslInstallRoot')
 $clipiaRoot = [string](Get-RequiredConfigValue -Config $config -Name 'ClipiaRoot')
@@ -25,6 +25,8 @@ $runtimeDataRoot = [string](Get-RequiredConfigValue -Config $config -Name 'Runti
 $backupRoot = [string](Get-RequiredConfigValue -Config $config -Name 'BackupRoot')
 $restoreResult = [string](Get-RequiredConfigValue -Config $config -Name 'RestoreResultPath')
 $serviceRuntime = [string](Get-RequiredConfigValue -Config $config.Environment -Name 'SERVICE_RUNTIME_DIR')
+$dockerEnvPath = [string](Get-RequiredConfigValue -Config $config -Name 'DockerEnvPath')
+$cloudflareCredential = [string](Get-RequiredConfigValue -Config $config -Name 'CloudflareCredentialsPath')
 $logPath = Join-Path $RuntimeRoot 'logs\bootstrap.jsonl'
 
 function Invoke-AsServiceAccount {
@@ -62,6 +64,9 @@ if (-not $existingAccount -and $PSCmdlet.ShouldProcess($serviceAccount, 'Criar c
     Write-StructuredLog -Path $logPath -Event 'service-account' -Outcome 'created' -Data @{ account = $serviceAccount }
 }
 $servicePrincipal = "$env:COMPUTERNAME\$serviceAccount"
+if ($PSCmdlet.ShouldProcess($servicePrincipal, 'Negar login local e RDP para a conta de servico')) {
+    Add-DenyInteractiveLogonRights -AccountName $servicePrincipal
+}
 
 foreach ($repository in @($clipiaRoot, $tracoRoot, $statusRoot)) {
     if (-not $WhatIfPreference -and -not (Test-Path -LiteralPath $repository -PathType Container)) {
@@ -87,15 +92,19 @@ foreach ($path in $writablePaths) {
     }
     if ($PSCmdlet.ShouldProcess($path, 'Criar runtime e conceder Modify a conta de servico')) {
         New-Item -ItemType Directory -Path $path -Force | Out-Null
-        & icacls.exe $path /grant:r "${servicePrincipal}:(OI)(CI)(M)" /T /C | Out-Null
+        & icacls.exe $path /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)(F)' `
+            '*S-1-5-32-544:(OI)(CI)(F)' "${servicePrincipal}:(OI)(CI)(M)" /T /C | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'Falha ao preparar diretorio gravavel de runtime.' }
     }
 }
 
-if ($PSCmdlet.ShouldProcess($resolvedSecrets, 'Restringir configuracao privada ao sistema, administradores e servico')) {
-    & icacls.exe $resolvedSecrets /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' `
-        "${servicePrincipal}:(R)" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Falha ao restringir a configuracao privada.' }
+foreach ($privateFile in @($resolvedSecrets, $dockerEnvPath, $cloudflareCredential)) {
+    if (-not $WhatIfPreference -and -not (Test-Path -LiteralPath $privateFile -PathType Leaf)) {
+        throw 'Arquivo privado operacional ausente.'
+    }
+    if ($PSCmdlet.ShouldProcess($privateFile, 'Restringir arquivo ao sistema, administradores e servico')) {
+        Set-PrivateFileAcl -Path $privateFile -ServicePrincipal $servicePrincipal
+    }
 }
 
 $winlogon = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -ErrorAction SilentlyContinue
@@ -113,12 +122,9 @@ if ($PSCmdlet.ShouldProcess('Windows Subsystem for Linux', 'Garantir recursos se
 
 if ($PSCmdlet.ShouldProcess($wslInstallRoot, 'Preparar diretorio da distribuicao WSL')) {
     New-Item -ItemType Directory -Path $wslInstallRoot -Force | Out-Null
-    $acl = Get-Acl -LiteralPath $wslInstallRoot
-    $rule = [Security.AccessControl.FileSystemAccessRule]::new(
-        $servicePrincipal, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'
-    )
-    $acl.SetAccessRule($rule)
-    Set-Acl -LiteralPath $wslInstallRoot -AclObject $acl
+    & icacls.exe $wslInstallRoot /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)(F)' `
+        '*S-1-5-32-544:(OI)(CI)(F)' "${servicePrincipal}:(OI)(CI)(F)" /T /C | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Falha ao proteger o diretorio WSL.' }
 }
 
 $distroList = @()

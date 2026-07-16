@@ -12,7 +12,7 @@ $resolvedSecrets = Assert-SecretsOutsideRepository -SecretsPath $SecretsPath -Re
 $config = Import-PowerShellDataFile -LiteralPath $resolvedSecrets
 $serviceAccount = [string](Get-RequiredConfigValue -Config $config -Name 'ServiceAccount')
 $servicePrincipal = "$env:COMPUTERNAME\$serviceAccount"
-$tunnelId = [string](Get-RequiredConfigValue -Config $config -Name 'CloudflareTunnelId')
+$tunnelId = Assert-NotPlaceholder -Value ([string](Get-RequiredConfigValue -Config $config -Name 'CloudflareTunnelId')) -Name 'CloudflareTunnelId'
 $privateCredential = [string](Get-RequiredConfigValue -Config $config -Name 'CloudflareCredentialsPath')
 $configPath = [string](Get-RequiredConfigValue -Config $config -Name 'CloudflareConfigPath')
 $hosts = $config.CloudflareHosts
@@ -21,6 +21,7 @@ foreach ($key in @('Clipia', 'ClipiaWww', 'ClipiaApi', 'Traco', 'TracoWww', 'Sta
     if ([string]::IsNullOrWhiteSpace([string]$hosts[$key]) -or [string]$hosts[$key] -notmatch '^[A-Za-z0-9.-]+$') {
         throw "Hostname Cloudflare invalido: $key"
     }
+    [void](Assert-NotPlaceholder -Value ([string]$hosts[$key]) -Name "CloudflareHosts.$key")
 }
 if ($tunnelId -notmatch '^[A-Za-z0-9-]+$') { throw 'CloudflareTunnelId invalido.' }
 $privateCredential = Assert-SecretsOutsideRepository -SecretsPath $privateCredential -RepositoryRoots @($repositoryRoot)
@@ -30,8 +31,7 @@ $configPath = Assert-PathWithin -Path $configPath -Root $RuntimeRoot -Label 'Clo
 if ($PSCmdlet.ShouldProcess($credentialTarget, 'Copiar credencial de tunnel para runtime privado')) {
     New-Item -ItemType Directory -Path $RuntimeRoot -Force | Out-Null
     Copy-Item -LiteralPath $privateCredential -Destination $credentialTarget -Force
-    & icacls.exe $credentialTarget /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' "${servicePrincipal}:(R)" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Falha ao restringir ACL da credencial Cloudflare.' }
+    Set-PrivateFileAcl -Path $credentialTarget -ServicePrincipal $servicePrincipal
 }
 
 # A negacao Kindle precisa preceder o catch-all do status. O engine e os probes
@@ -46,12 +46,21 @@ ingress:
   - hostname: $($hosts.ClipiaWww)
     service: http://127.0.0.1:3003
   - hostname: $($hosts.ClipiaApi)
+    path: ^/health/deep$
+    service: http_status:404
+  - hostname: $($hosts.ClipiaApi)
     service: http://127.0.0.1:8005
+  - hostname: $($hosts.Traco)
+    path: ^/app/api/health/deep$
+    service: http_status:404
   - hostname: $($hosts.Traco)
     path: ^/app(/.*)?$
     service: http://127.0.0.1:3010
   - hostname: $($hosts.Traco)
     service: http://127.0.0.1:3011
+  - hostname: $($hosts.TracoWww)
+    path: ^/app/api/health/deep$
+    service: http_status:404
   - hostname: $($hosts.TracoWww)
     path: ^/app(/.*)?$
     service: http://127.0.0.1:3010
@@ -67,6 +76,5 @@ ingress:
 if ($PSCmdlet.ShouldProcess($configPath, 'Gravar ingress notebook com Kindle privado')) {
     New-Item -ItemType Directory -Path (Split-Path -Parent $configPath) -Force | Out-Null
     [IO.File]::WriteAllText($configPath, $yaml, [Text.UTF8Encoding]::new($false))
-    & icacls.exe $configPath /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' "${servicePrincipal}:(R)" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Falha ao restringir ACL da configuracao Cloudflare.' }
+    Set-PrivateFileAcl -Path $configPath -ServicePrincipal $servicePrincipal
 }

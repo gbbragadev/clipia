@@ -1,7 +1,9 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [Parameter(Mandatory = $true)][string]$SecretsPath,
-    [string]$DistroName = 'ClipiaServices'
+    [string]$DistroName = 'ClipiaServices',
+    [ValidateSet('StartRuntime', 'StartRestore', 'StopRestore')]
+    [string]$Mode = 'StartRuntime'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -19,6 +21,9 @@ $dockerEnvPath = Assert-SecretsOutsideRepository -SecretsPath $dockerEnvPath `
 foreach ($path in @($dockerEnvPath, (Join-Path $clipiaRoot 'docker-compose.yml'), (Join-Path $tracoRoot 'infra\docker-compose.yml'))) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Arquivo operacional ausente." }
 }
+if (Select-String -LiteralPath $dockerEnvPath -Pattern '(?i)CHANGE_ME|placeholder' -Quiet) {
+    throw 'DockerEnvPath ainda contem valores de exemplo.'
+}
 
 function Convert-WslPath([string]$Path) {
     $value = (& wsl.exe -d $DistroName --exec wslpath -a ([IO.Path]::GetFullPath($Path)) | Select-Object -Last 1)
@@ -29,6 +34,22 @@ function Convert-WslPath([string]$Path) {
 $linuxEnv = Convert-WslPath $dockerEnvPath
 $clipiaCompose = Convert-WslPath (Join-Path $clipiaRoot 'docker-compose.yml')
 $tracoCompose = Convert-WslPath (Join-Path $tracoRoot 'infra\docker-compose.yml')
+if ($Mode -eq 'StartRestore') {
+    if ($PSCmdlet.ShouldProcess('Restore PostgreSQL isolado', 'Iniciar container temporario')) {
+        & wsl.exe -d $DistroName --exec docker compose --env-file $linuxEnv -f $clipiaCompose `
+            up -d --wait restore-postgres
+        if ($LASTEXITCODE -ne 0) { throw 'Falha ao iniciar PostgreSQL isolado de restore.' }
+    }
+    return
+}
+if ($Mode -eq 'StopRestore') {
+    if ($PSCmdlet.ShouldProcess('Restore PostgreSQL isolado', 'Parar container temporario')) {
+        & wsl.exe -d $DistroName --exec docker compose --env-file $linuxEnv -f $clipiaCompose `
+            stop restore-postgres
+        if ($LASTEXITCODE -ne 0) { throw 'Falha ao parar PostgreSQL isolado de restore.' }
+    }
+    return
+}
 if ($PSCmdlet.ShouldProcess('Clipia PostgreSQL/Redis', 'Iniciar containers no Docker Engine WSL')) {
     & wsl.exe -d $DistroName --exec docker compose --env-file $linuxEnv -f $clipiaCompose up -d postgres redis
     if ($LASTEXITCODE -ne 0) { throw 'Falha ao iniciar os dados do Clipia.' }

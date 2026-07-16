@@ -48,7 +48,10 @@ def test_bootstrap_is_per_user_noninteractive_and_ac_only() -> None:
     assert "SERVICE_RUNTIME_DIR" in source
     assert "(OI)(CI)(RX)" in source
     assert "(OI)(CI)(M)" in source
-    assert "*S-1-5-32-544:(F)" in source
+    assert "*S-1-5-32-544:(OI)(CI)(F)" in source
+    assert "Add-DenyInteractiveLogonRights" in source
+    assert "SeDenyInteractiveLogonRight" in read("common.ps1")
+    assert "SeDenyRemoteInteractiveLogonRight" in read("common.ps1")
 
 
 def test_startup_tasks_run_without_login_and_restart() -> None:
@@ -72,6 +75,7 @@ def test_smb_is_media_only_with_tailscale_firewall_scope() -> None:
     assert "-FullAccess $sharePrincipal" in source
     assert "-FullAccess 'Everyone'" not in source
     assert "0.0.0.0/0" not in source
+    assert "$access.AccountName -ne $sharePrincipal" in source
 
 
 def test_private_runtime_paths_are_explicit_and_outside_repositories() -> None:
@@ -84,9 +88,25 @@ def test_private_runtime_paths_are_explicit_and_outside_repositories() -> None:
     assert "RestoreResultPath" in service_runner
     assert "-ResultPath $restoreResult" in service_runner
     assert "-PythonPath $python" in service_runner
+    assert "TRACO_WEB_DATABASE_URL" in service_runner
+    assert "-Mode StartRestore" in service_runner and "-Mode StopRestore" in service_runner
 
     for script in ("_run-backend.ps1", "_run-worker.ps1", "_run-frontend.ps1"):
         assert "SERVICE_RUNTIME_DIR" in (ROOT / "scripts" / script).read_text(encoding="utf-8")
+
+    template = read("always-on.config.example.psd1")
+    for key in (
+        "JWT_SECRET",
+        "CORS_ORIGINS",
+        "METRICS_TOKEN",
+        "FRONTEND_URL",
+        "BACKEND_URL",
+        "TRUSTED_HOSTS",
+        "TRACO_WEB_DATABASE_URL",
+    ):
+        assert key in template
+    assert "scripts\\fixtures\\restore-sample-project" in template
+    assert "127.0.0.1:5436/postgres" in template
 
 
 def test_cloudflare_denies_kindle_before_status_catchall() -> None:
@@ -96,6 +116,8 @@ def test_cloudflare_denies_kindle_before_status_catchall() -> None:
     assert deny < status
     assert "http_status:404" in source
     assert source.count("path: ^/app(/.*)?$") == 2
+    assert source.count("path: ^/app/api/health/deep$") == 2
+    assert "path: ^/health/deep$" in source
     assert "ClipiaWww" in source and "TracoWww" in source
     for forbidden in (":5432", ":5435", ":6379", ":6382", ":8010", ":8090", ":445"):
         assert forbidden not in source
@@ -117,6 +139,9 @@ def test_smoke_is_read_only_by_default_and_public_kindle_is_negative() -> None:
     assert "PublicStatusUrl" in source and "/kindle" in source
     assert "ExpectedStatus 404" in source
     assert "150GB" in source
+    assert "ExpectedStatus 503" in source and "ExpectedBodyValue 'unhealthy'" in source
+    assert "RequireWolTimeout" in source
+    assert "LastRunTime -ge $lastBoot" in source
 
 
 def test_scripts_do_not_contain_secret_values_or_public_database_routes() -> None:
@@ -129,3 +154,10 @@ def test_scripts_do_not_contain_secret_values_or_public_database_routes() -> Non
     )
     for pattern in patterns:
         assert not re.search(pattern, sources)
+
+
+def test_qsv_benchmark_requires_speed_visual_audio_and_subtitle_parity() -> None:
+    source = read("benchmark-qsv.ps1")
+    for expected in ("libx264", "h264_qsv", "0.30", "SSIM", "audio", "subtitle"):
+        assert expected in source
+    assert "$speedGain -ge 0.30 -and $streamsMatch -and $visualMatch" in source

@@ -38,6 +38,7 @@ switch ($TaskName) {
     }
     'Traco-Stack' {
         $dockerEnv = [string](Get-RequiredConfigValue -Config $config -Name 'DockerEnvPath')
+        $env:DATABASE_URL = [string](Get-RequiredConfigValue -Config $config.Environment -Name 'TRACO_WEB_DATABASE_URL')
         while ($true) {
             & (Join-Path $tracoRoot 'scripts\run-notebook-services.ps1') -Root $tracoRoot `
                 -WslDistro $distro -DockerEnvPath $dockerEnv
@@ -80,7 +81,16 @@ switch ($TaskName) {
             Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName '.offsite-verified.json') } |
             Sort-Object Name -Descending | Select-Object -First 1
         if (-not $latest) { throw 'Nenhum backup local verificado para o teste de restauracao.' }
-        & (Join-Path $clipiaRoot 'scripts\test-backup-restore.ps1') -BackupPath $latest.FullName `
-            -ResultPath $restoreResult
+        & (Join-Path $PSScriptRoot 'run-data-services.ps1') -SecretsPath $resolvedSecrets `
+            -DistroName $distro -Mode StartRestore
+        try {
+            & (Join-Path $clipiaRoot 'scripts\test-backup-restore.ps1') -BackupPath $latest.FullName `
+                -ResultPath $restoreResult
+            if ($LASTEXITCODE -ne 0) { throw 'Teste de restauracao falhou.' }
+        }
+        finally {
+            & (Join-Path $PSScriptRoot 'run-data-services.ps1') -SecretsPath $resolvedSecrets `
+                -DistroName $distro -Mode StopRestore
+        }
     }
 }

@@ -14,6 +14,7 @@ if ($smoke -isnot [hashtable]) { throw 'Secao Smoke obrigatoria no PSD1 privado.
 $serviceAccount = [string](Get-RequiredConfigValue -Config $config -Name 'ServiceAccount')
 $taskPrefix = if ($config.TaskPrefix) { [string]$config.TaskPrefix } else { 'AlwaysOn' }
 $results = [System.Collections.Generic.List[object]]::new()
+$lastBoot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
 
 function Add-Result([string]$Name, [bool]$Passed, [string]$Detail) {
     $results.Add([ordered]@{ name = $Name; passed = $Passed; detail = $Detail })
@@ -45,9 +46,11 @@ function Test-Http {
 $requiredTasks = @('Data', 'Clipia-API', 'Clipia-Control', 'Clipia-RenderNotebook', 'Clipia-Frontend', 'Traco-Stack', 'StatusPage', 'Ops-Companion', 'Cloudflared')
 foreach ($name in $requiredTasks) {
     $task = Get-ScheduledTask -TaskName "$taskPrefix-$name" -ErrorAction SilentlyContinue
+    $info = if ($task) { Get-ScheduledTaskInfo -TaskName "$taskPrefix-$name" -ErrorAction SilentlyContinue } else { $null }
     $valid = $null -ne $task -and $task.State -ne 'Disabled' -and
-        $task.Principal.UserId -match [regex]::Escape($serviceAccount) -and $task.Principal.LogonType -eq 'Password'
-    Add-Result "task-$name" $valid $(if ($valid) { 'startup-no-login' } else { 'missing-or-wrong-principal' })
+        $task.Principal.UserId -match [regex]::Escape($serviceAccount) -and $task.Principal.LogonType -eq 'Password' -and
+        $null -ne $info -and $info.LastRunTime -ge $lastBoot -and $info.LastTaskResult -in @(0, 267009)
+    Add-Result "task-$name" $valid $(if ($valid) { 'ran-since-boot-no-login' } else { 'not-proven-after-boot' })
 }
 
 Test-Http -Name 'clipia-deep' -Url ([string]$smoke.ClipiaDeepUrl) -ExpectedStatus 200 -ExpectedBodyValue 'healthy'
@@ -55,7 +58,7 @@ Test-Http -Name 'traco-landing' -Url ([string]$smoke.TracoLandingUrl) -ExpectedS
 Test-Http -Name 'traco-app' -Url ([string]$smoke.TracoAppUrl) -ExpectedStatus 200
 Test-Http -Name 'traco-deep' -Url ([string]$smoke.TracoDeepUrl) -ExpectedStatus 200 -ExpectedBodyValue 'healthy'
 Test-Http -Name 'status-page' -Url ([string]$smoke.StatusHealthUrl) -ExpectedStatus 200 -ExpectedBodyValue 'ok'
-Test-Http -Name 'desktop-fallback' -Url ([string]$smoke.DesktopFallbackUrl) -ExpectedStatus 200 -ExpectedBodyValue 'healthy'
+Test-Http -Name 'desktop-offline' -Url ([string]$smoke.DesktopFallbackUrl) -ExpectedStatus 503 -ExpectedBodyValue 'unhealthy'
 Test-Http -Name 'backup-and-restore-age' -Url ([string]$smoke.BackupHealthUrl) -ExpectedStatus 200 -ExpectedBodyValue 'healthy'
 Test-Http -Name 'disk-companion' -Url ([string]$smoke.DiskHealthUrl) -ExpectedStatus 200 -ExpectedBodyValue 'healthy'
 
@@ -91,14 +94,15 @@ if ($smoke.LoginUrl -and $smoke.SmokeUserEmail -and $smoke.SmokeUserPassword) {
 }
 
 if ($AllowRenderTest) {
-    $renderScript = [string](Get-RequiredConfigValue -Config $smoke -Name 'RenderSmokeScript')
+    $renderScript = [string](Get-RequiredConfigValue -Config $smoke -Name 'FallbackSmokeScript')
     $credentialPath = [string](Get-RequiredConfigValue -Config $smoke -Name 'RenderCredentialPath')
-    if ($PSCmdlet.ShouldProcess('Clipia CPU smoke render', 'Executar render que pode consumir credito de teste')) {
-        & $renderScript -CredentialPath $credentialPath -ExecutionTarget notebook -SmallFixture
-        Add-Result 'render-notebook' ($LASTEXITCODE -eq 0) $(if ($LASTEXITCODE -eq 0) { 'ok' } else { 'failed' })
+    if ($PSCmdlet.ShouldProcess('Clipia WoL timeout e fallback CPU', 'Executar cadeia que pode consumir credito de teste')) {
+        & $renderScript -CredentialPath $credentialPath -ExpectedInitialTarget desktop `
+            -ExpectedFallbackTarget notebook -RequireWolTimeout -SmallFixture
+        Add-Result 'render-wol-fallback' ($LASTEXITCODE -eq 0) $(if ($LASTEXITCODE -eq 0) { 'ok' } else { 'failed' })
     }
 } else {
-    Add-Result 'render-notebook' $true 'skipped-read-only'
+    Add-Result 'render-wol-fallback' $true 'skipped-read-only'
 }
 
 $passed = @($results | Where-Object { -not $_.passed }).Count -eq 0

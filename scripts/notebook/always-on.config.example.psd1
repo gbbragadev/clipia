@@ -16,7 +16,7 @@
     BackupRoot = 'C:\ProgramData\ClipiaAlwaysOn\backups'
     StatusDatabasePath = 'C:\ProgramData\ClipiaAlwaysOn\data\status-page\status.db'
     RestoreResultPath = 'C:\ProgramData\ClipiaAlwaysOn\restore-tests\latest.json'
-    SampleProjectPath = 'C:\ProgramData\ClipiaAlwaysOn\fixtures\restore-sample-project'
+    SampleProjectPath = 'C:\Services\clipia\scripts\fixtures\restore-sample-project'
     DockerEnvPath = 'C:\ProgramData\ClipiaAlwaysOn\secrets\docker.env'
 
     MediaShareAccount = 'clipia-media'
@@ -44,6 +44,7 @@
         REDIS_URL = 'redis://127.0.0.1:6382/0'
         TU_DATABASE_URL = 'postgresql+psycopg://traco:CHANGE_ME@127.0.0.1:5432/traco'
         TRACO_DATABASE_URL = 'postgresql://traco:CHANGE_ME@127.0.0.1:5432/traco'
+        TRACO_WEB_DATABASE_URL = 'postgresql://traco:CHANGE_ME@127.0.0.1:5432/traco'
         DB_PATH = 'C:\ProgramData\ClipiaAlwaysOn\data\status-page\status.db'
         CONFIG_PATH = 'C:\Services\status-page\apps\api\config.yaml'
         EXECUTION_TARGET = 'notebook'
@@ -51,7 +52,14 @@
         BACKUP_ROOT = 'C:\ProgramData\ClipiaAlwaysOn\backups'
         RESTORE_RESULT_PATH = 'C:\ProgramData\ClipiaAlwaysOn\restore-tests\latest.json'
         RCLONE_CRYPT_REMOTE = 'gdrive-crypt:always-on'
-        RESTORE_POSTGRES_ADMIN_URL = 'postgresql://postgres:CHANGE_ME@127.0.0.1:5435/postgres'
+        RESTORE_POSTGRES_ADMIN_URL = 'postgresql://restore:CHANGE_ME@127.0.0.1:5436/postgres'
+        JWT_SECRET = 'CHANGE_ME_AT_LEAST_32_RANDOM_CHARACTERS'
+        CORS_ORIGINS = 'https://clipia.example.com'
+        METRICS_TOKEN = 'CHANGE_ME_RANDOM_METRICS_TOKEN'
+        FRONTEND_URL = 'https://clipia.example.com'
+        BACKEND_URL = 'https://api.clipia.example.com'
+        TRUSTED_HOSTS = 'clipia.example.com,api.clipia.example.com,127.0.0.1'
+        KINDLE_ALLOWED_CIDRS = '127.0.0.0/8,::1/128,192.168.3.0/24,100.64.0.0/10'
         EVOLUTION_API_URL = 'http://127.0.0.1:8080'
         EVOLUTION_INSTANCE = 'CHANGE_ME'
         EVOLUTION_API_KEY = 'CHANGE_ME'
@@ -77,7 +85,7 @@
             @{ Name = 'traco'; Url = 'https://traco.example.com/' },
             @{ Name = 'status'; Url = 'https://status.example.com/api/health' }
         )
-        RenderSmokeScript = 'C:\ProgramData\ClipiaAlwaysOn\private\render-smoke.ps1'
+        FallbackSmokeScript = 'C:\ProgramData\ClipiaAlwaysOn\private\render-fallback-smoke.ps1'
         RenderCredentialPath = 'C:\ProgramData\ClipiaAlwaysOn\secrets\render-smoke.json'
     }
 }

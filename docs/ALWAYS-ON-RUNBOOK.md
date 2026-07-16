@@ -28,6 +28,14 @@ Copy `scripts/notebook/always-on.config.example.psd1` to
 account. Copy `scripts/notebook/docker.env.example` beside it as `docker.env`
 and replace the database passwords. Neither private file belongs in Git.
 
+The service account is denied local and Remote Desktop logon. To rotate its
+password, stop the `AlwaysOn-*` tasks, set a new random local-user password,
+update the private PSD1, and rerun `install-startup-tasks.ps1`; Task Scheduler
+stores the old batch-logon credential until every task is registered again.
+Keep an administrator account and the SSH key as the recovery path. To recover
+the service account, reset its password from that administrator account and
+repeat the same task-registration procedure; never enable automatic login.
+
 Configure the status page's ignored `apps/api/.env` from its `.env.example`.
 Its `config.yaml` already contains strict probes for Clipia, Traço, desktop,
 backup and disk. Configure `rclone crypt` outside the repositories and point

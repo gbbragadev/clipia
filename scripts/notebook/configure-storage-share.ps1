@@ -14,7 +14,7 @@ $config = Import-PowerShellDataFile -LiteralPath $resolvedSecrets
 $runtimeDataRoot = [string](Get-RequiredConfigValue -Config $config -Name 'RuntimeDataRoot')
 $mediaRoot = [string](Get-RequiredConfigValue -Config $config -Name 'MediaRoot')
 $shareAccount = [string](Get-RequiredConfigValue -Config $config -Name 'MediaShareAccount')
-$sharePassword = [string](Get-RequiredConfigValue -Config $config -Name 'MediaSharePassword')
+$sharePassword = Assert-NotPlaceholder -Value ([string](Get-RequiredConfigValue -Config $config -Name 'MediaSharePassword')) -Name 'MediaSharePassword'
 $sharePrincipal = "$env:COMPUTERNAME\$shareAccount"
 
 function Assert-MediaPath {
@@ -60,7 +60,7 @@ if (-not $existingShare -and $PSCmdlet.ShouldProcess($ShareName, 'Criar SMB some
 }
 if (Get-SmbShare -Name $ShareName -ErrorAction SilentlyContinue) {
     foreach ($access in @(Get-SmbShareAccess -Name $ShareName -ErrorAction SilentlyContinue)) {
-        if ($access.AccountName -in @('Everyone', 'Guest', 'ANONYMOUS LOGON') -and
+        if ($access.AccountName -ne $sharePrincipal -and
             $PSCmdlet.ShouldProcess("$ShareName/$($access.AccountName)", 'Remover acesso publico')) {
             Revoke-SmbShareAccess -Name $ShareName -AccountName $access.AccountName -Force -Confirm:$false
         }

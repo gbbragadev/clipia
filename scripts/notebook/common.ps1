@@ -35,6 +35,98 @@ function Get-RequiredConfigValue {
     return $value
 }
 
+function Assert-NotPlaceholder {
+    param(
+        [Parameter(Mandatory = $true)][string]$Value,
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+    if ([string]::IsNullOrWhiteSpace($Value) -or
+        $Value -match '(?i)CHANGE_ME|example\.com|troque[-_ ]|placeholder') {
+        throw "Configuracao privada nao substituida: $Name"
+    }
+    return $Value
+}
+
+function Add-DenyInteractiveLogonRights {
+    param([Parameter(Mandatory = $true)][string]$AccountName)
+    if (-not ('AlwaysOnLsaRights' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+
+public static class AlwaysOnLsaRights {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LSA_OBJECT_ATTRIBUTES {
+        public UInt32 Length;
+        public IntPtr RootDirectory;
+        public IntPtr ObjectName;
+        public UInt32 Attributes;
+        public IntPtr SecurityDescriptor;
+        public IntPtr SecurityQualityOfService;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct LSA_UNICODE_STRING {
+        public UInt16 Length;
+        public UInt16 MaximumLength;
+        public IntPtr Buffer;
+    }
+
+    [DllImport("advapi32.dll")]
+    private static extern UInt32 LsaOpenPolicy(IntPtr systemName,
+        ref LSA_OBJECT_ATTRIBUTES objectAttributes, UInt32 desiredAccess, out IntPtr policyHandle);
+    [DllImport("advapi32.dll")]
+    private static extern UInt32 LsaAddAccountRights(IntPtr policyHandle, byte[] accountSid,
+        LSA_UNICODE_STRING[] userRights, UInt32 countOfRights);
+    [DllImport("advapi32.dll")]
+    private static extern UInt32 LsaNtStatusToWinError(UInt32 status);
+    [DllImport("advapi32.dll")]
+    private static extern UInt32 LsaClose(IntPtr policyHandle);
+
+    public static void Add(string sidValue, string[] rights) {
+        var sid = new SecurityIdentifier(sidValue);
+        var sidBytes = new byte[sid.BinaryLength];
+        sid.GetBinaryForm(sidBytes, 0);
+        var attributes = new LSA_OBJECT_ATTRIBUTES();
+        attributes.Length = (UInt32)Marshal.SizeOf(typeof(LSA_OBJECT_ATTRIBUTES));
+        IntPtr handle;
+        UInt32 status = LsaOpenPolicy(IntPtr.Zero, ref attributes, 0x00000800, out handle);
+        if (status != 0) throw new Win32Exception((int)LsaNtStatusToWinError(status));
+        var values = new LSA_UNICODE_STRING[rights.Length];
+        try {
+            for (int i = 0; i < rights.Length; i++) {
+                values[i].Buffer = Marshal.StringToHGlobalUni(rights[i]);
+                values[i].Length = (UInt16)(rights[i].Length * 2);
+                values[i].MaximumLength = (UInt16)((rights[i].Length + 1) * 2);
+            }
+            status = LsaAddAccountRights(handle, sidBytes, values, (UInt32)values.Length);
+            if (status != 0) throw new Win32Exception((int)LsaNtStatusToWinError(status));
+        } finally {
+            foreach (var value in values) if (value.Buffer != IntPtr.Zero) Marshal.FreeHGlobal(value.Buffer);
+            LsaClose(handle);
+        }
+    }
+}
+'@
+    }
+    $sid = ([Security.Principal.NTAccount]$AccountName).Translate(
+        [Security.Principal.SecurityIdentifier]
+    ).Value
+    [AlwaysOnLsaRights]::Add($sid, @('SeDenyInteractiveLogonRight', 'SeDenyRemoteInteractiveLogonRight'))
+}
+
+function Set-PrivateFileAcl {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$ServicePrincipal
+    )
+    & icacls.exe $Path /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' `
+        "${ServicePrincipal}:(R)" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Falha ao restringir arquivo privado.' }
+}
+
 function ConvertTo-SafeLogData {
     param([hashtable]$Data)
     $safe = [ordered]@{}
