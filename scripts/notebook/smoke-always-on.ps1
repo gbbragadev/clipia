@@ -62,7 +62,13 @@ Test-Http -Name 'traco-landing' -Url ([string]$smoke.TracoLandingUrl) -ExpectedS
 Test-Http -Name 'traco-app' -Url ([string]$smoke.TracoAppUrl) -ExpectedStatus 200
 Test-Http -Name 'traco-deep' -Url ([string]$smoke.TracoDeepUrl) -ExpectedStatus 200 -ExpectedBodyValue 'healthy'
 Test-Http -Name 'status-page' -Url ([string]$smoke.StatusHealthUrl) -ExpectedStatus 200 -ExpectedBodyValue 'ok'
-Test-Http -Name 'desktop-offline' -Url ([string]$smoke.DesktopFallbackUrl) -ExpectedStatus 503 -ExpectedBodyValue 'unhealthy'
+if ($AllowRenderTest) {
+    Test-Http -Name 'desktop-offline' -Url ([string]$smoke.DesktopFallbackUrl) `
+        -ExpectedStatus 503 -ExpectedBodyValue 'unhealthy'
+} else {
+    Test-Http -Name 'desktop-heartbeat' -Url ([string]$smoke.DesktopFallbackUrl) `
+        -ExpectedStatus 200 -ExpectedBodyValue 'healthy'
+}
 Test-Http -Name 'backup-and-restore-age' -Url ([string]$smoke.BackupHealthUrl) -ExpectedStatus 200 -ExpectedBodyValue 'healthy'
 Test-Http -Name 'disk-companion' -Url ([string]$smoke.DiskHealthUrl) -ExpectedStatus 200 -ExpectedBodyValue 'healthy'
 
