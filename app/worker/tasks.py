@@ -26,7 +26,11 @@ from app.services.tts import synthesize_narration
 from app.templates import get_template
 from app.utils.files import bytes_to_gb, cleanup_job_dir, get_job_dir, get_output_dir, remove_path
 from app.worker.celery_app import celery_app
-from app.worker.execution_routing import ExecutionTarget, execution_queue
+from app.worker.execution_routing import (
+    ExecutionTarget,
+    build_execution_routing_dependencies,
+    execution_queue,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1213,7 +1217,7 @@ async def _reconcile_undispatched_job_operations_async() -> dict[str, int]:
                 pending_dispatch.id,
                 send=_send_job_dispatch_message,
                 allow_republish=pending_dispatch.state == "published",
-                redis_client=_redis,
+                routing=build_execution_routing_dependencies(_redis, settings),
             )
             if outcome == "published":
                 if pending_dispatch.kind == "generation":

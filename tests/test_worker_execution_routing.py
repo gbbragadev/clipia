@@ -1,6 +1,10 @@
+import asyncio
 import io
 import json
+import threading
+import time
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -15,6 +19,7 @@ from app.services.dispatch_outbox import DispatchPayload, create_dispatch, publi
 from app.worker import tasks as worker_tasks
 from app.worker.celery_app import celery_app
 from app.worker.execution_routing import (
+    ExecutionRoutingDependencies,
     choose_execution_target,
     ensure_dispatch_execution_target,
     execution_queue,
@@ -33,6 +38,17 @@ class HeartbeatRedis:
         return self.current_ttl
 
 
+class MonotonicClock:
+    def __init__(self) -> None:
+        self.current = 0.0
+
+    def __call__(self) -> float:
+        return self.current
+
+    def advance(self, seconds: float) -> None:
+        self.current += seconds
+
+
 def routing_settings(**overrides):
     values = {
         "DESKTOP_HEARTBEAT_KEY": "clipia:workers:desktop",
@@ -44,6 +60,23 @@ def routing_settings(**overrides):
     }
     values.update(overrides)
     return SimpleNamespace(**values)
+
+
+def routing_dependencies(
+    redis_client: object,
+    wake_sender: Callable[[], bool | None],
+    wait: Callable[[float], object],
+    settings: SimpleNamespace,
+    *,
+    clock: Callable[[], float] = time.monotonic,
+) -> ExecutionRoutingDependencies:
+    return ExecutionRoutingDependencies(
+        redis_client=redis_client,
+        wake_sender=wake_sender,
+        wait=wait,
+        settings=settings,
+        clock=clock,
+    )
 
 
 def test_fresh_desktop_heartbeat_selects_desktop_without_wake_or_wait():
@@ -67,12 +100,18 @@ def test_stale_desktop_heartbeat_sends_one_wake_and_waits_no_more_than_timeout()
     redis_client = HeartbeatRedis({"target": "desktop", "hostname": "render-pc"}, ttl=-1)
     wake_calls: list[bool] = []
     waits: list[float] = []
+    clock = MonotonicClock()
+
+    def wait(seconds: float) -> None:
+        waits.append(seconds)
+        clock.advance(seconds)
 
     target = choose_execution_target(
         redis_client,
         lambda: wake_calls.append(True),
-        waits.append,
+        wait,
         routing_settings(DESKTOP_WAKE_TIMEOUT_SECONDS=180, DESKTOP_HEARTBEAT_POLL_SECONDS=30),
+        clock=clock,
     )
 
     assert target == "notebook"
@@ -81,13 +120,37 @@ def test_stale_desktop_heartbeat_sends_one_wake_and_waits_no_more_than_timeout()
     assert all(0 < seconds <= 30 for seconds in waits)
 
 
-def test_desktop_heartbeat_that_appears_after_wake_is_selected():
+def test_wake_wait_uses_monotonic_deadline_capped_at_180_seconds():
     redis_client = HeartbeatRedis(None, ttl=-2)
-    wake_calls: list[bool] = []
+    clock = MonotonicClock()
     waits: list[float] = []
 
     def wait(seconds: float) -> None:
         waits.append(seconds)
+        clock.advance(seconds)
+
+    target = choose_execution_target(
+        redis_client,
+        lambda: None,
+        wait,
+        routing_settings(DESKTOP_WAKE_TIMEOUT_SECONDS=181, DESKTOP_HEARTBEAT_POLL_SECONDS=30),
+        clock=clock,
+    )
+
+    assert target == "notebook"
+    assert sum(waits) == 180
+    assert clock.current == 180
+
+
+def test_desktop_heartbeat_that_appears_after_wake_is_selected():
+    redis_client = HeartbeatRedis(None, ttl=-2)
+    wake_calls: list[bool] = []
+    waits: list[float] = []
+    clock = MonotonicClock()
+
+    def wait(seconds: float) -> None:
+        waits.append(seconds)
+        clock.advance(seconds)
         redis_client.payload = json.dumps({"target": "desktop", "hostname": "render-pc"})
         redis_client.current_ttl = 90
 
@@ -96,6 +159,7 @@ def test_desktop_heartbeat_that_appears_after_wake_is_selected():
         lambda: wake_calls.append(True),
         wait,
         routing_settings(),
+        clock=clock,
     )
 
     assert target == "desktop"
@@ -147,10 +211,12 @@ async def test_existing_dispatch_target_bypasses_heartbeat_wake_and_debit(db_ses
     persisted = await ensure_dispatch_execution_target(
         db_session,
         dispatch.id,
-        redis_client=ForbiddenRedis(),
-        wake_sender=lambda: (_ for _ in ()).throw(AssertionError("persisted target must bypass WoL")),
-        wait=lambda _seconds: (_ for _ in ()).throw(AssertionError("persisted target must bypass wait")),
-        settings=routing_settings(),
+        routing=routing_dependencies(
+            ForbiddenRedis(),
+            lambda: (_ for _ in ()).throw(AssertionError("persisted target must bypass WoL")),
+            lambda _seconds: (_ for _ in ()).throw(AssertionError("persisted target must bypass wait")),
+            routing_settings(),
+        ),
     )
 
     assert persisted.execution_target == "desktop"
@@ -185,10 +251,12 @@ async def test_new_dispatch_persists_one_notebook_decision(db_session, verified_
     persisted = await ensure_dispatch_execution_target(
         db_session,
         dispatch.id,
-        redis_client=HeartbeatRedis(None, ttl=-2),
-        wake_sender=lambda: None,
-        wait=lambda _seconds: None,
-        settings=routing_settings(DESKTOP_WAKE_TIMEOUT_SECONDS=0),
+        routing=routing_dependencies(
+            HeartbeatRedis(None, ttl=-2),
+            lambda: None,
+            lambda _seconds: None,
+            routing_settings(DESKTOP_WAKE_TIMEOUT_SECONDS=0),
+        ),
     )
 
     assert persisted.execution_target == "notebook"
@@ -199,13 +267,15 @@ async def test_new_dispatch_persists_one_notebook_decision(db_session, verified_
     reused = await ensure_dispatch_execution_target(
         db_session,
         dispatch.id,
-        redis_client=SimpleNamespace(
-            get=lambda _key: (_ for _ in ()).throw(AssertionError("retry must not read heartbeat")),
-            ttl=lambda _key: (_ for _ in ()).throw(AssertionError("retry must not read heartbeat TTL")),
+        routing=routing_dependencies(
+            SimpleNamespace(
+                get=lambda _key: (_ for _ in ()).throw(AssertionError("retry must not read heartbeat")),
+                ttl=lambda _key: (_ for _ in ()).throw(AssertionError("retry must not read heartbeat TTL")),
+            ),
+            lambda: (_ for _ in ()).throw(AssertionError("retry must not send WoL")),
+            lambda _seconds: (_ for _ in ()).throw(AssertionError("retry must not wait")),
+            routing_settings(),
         ),
-        wake_sender=lambda: (_ for _ in ()).throw(AssertionError("retry must not send WoL")),
-        wait=lambda _seconds: (_ for _ in ()).throw(AssertionError("retry must not wait")),
-        settings=routing_settings(),
     )
     assert reused.execution_target == "notebook"
     assert reused.route_decided_at == decided_at
@@ -279,10 +349,12 @@ async def test_publish_persists_route_before_the_broker_callback(db_session, ver
         db_session,
         dispatch.id,
         send=lambda routed, *, task_id: observed.append((routed.execution_target, routed.route_decided_at)),
-        redis_client=HeartbeatRedis({"target": "desktop", "hostname": "render-pc"}, ttl=60),
-        wake_sender=lambda: (_ for _ in ()).throw(AssertionError("fresh heartbeat must not wake desktop")),
-        wait=lambda _seconds: (_ for _ in ()).throw(AssertionError("fresh heartbeat must not wait")),
-        routing_settings=routing_settings(),
+        routing=routing_dependencies(
+            HeartbeatRedis({"target": "desktop", "hostname": "render-pc"}, ttl=60),
+            lambda: (_ for _ in ()).throw(AssertionError("fresh heartbeat must not wake desktop")),
+            lambda _seconds: (_ for _ in ()).throw(AssertionError("fresh heartbeat must not wait")),
+            routing_settings(),
+        ),
     )
 
     assert outcome == "published"
@@ -350,3 +422,74 @@ def test_beat_reconcile_and_cleanup_work_is_routed_to_control_queue():
         assert entry["options"]["queue"] == "control"
     for task_name in control_tasks:
         assert celery_app.conf.task_routes[task_name]["queue"] == "control"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_publishers_share_one_transactional_route_decision(test_db, verified_user):
+    async with test_db["session_factory"]() as setup:
+        job = Job(
+            user_id=verified_user.id,
+            topic="Concurrent route",
+            style="educational",
+            duration_target=30,
+            template_id="stock_narration",
+            credit_cost=1,
+            status="queued",
+        )
+        setup.add(job)
+        await setup.flush()
+        dispatch = await create_dispatch(
+            setup,
+            job_id=job.id,
+            operation_id=job.id,
+            kind="generation",
+            payload=DispatchPayload(topic=job.topic),
+            debited_credits=1,
+            refine_debited=0,
+            pending_credits_snapshot=0,
+        )
+        dispatch_id = dispatch.id
+        await setup.commit()
+
+    calls_lock = threading.Lock()
+    first_wait_started = threading.Event()
+    wake_calls = 0
+    wait_calls = 0
+
+    def wake() -> None:
+        nonlocal wake_calls
+        with calls_lock:
+            wake_calls += 1
+
+    def wait(seconds: float) -> None:
+        nonlocal wait_calls
+        with calls_lock:
+            wait_calls += 1
+        first_wait_started.set()
+        time.sleep(seconds)
+
+    async def publish() -> str:
+        async with test_db["session_factory"]() as session:
+            return await publish_dispatch(
+                session,
+                dispatch_id,
+                send=lambda _dispatch, *, task_id: None,
+                routing=routing_dependencies(
+                    HeartbeatRedis(None, ttl=-2),
+                    wake,
+                    wait,
+                    routing_settings(
+                        DESKTOP_WAKE_TIMEOUT_SECONDS=0.2,
+                        DESKTOP_HEARTBEAT_POLL_SECONDS=0.2,
+                    ),
+                ),
+            )
+
+    first = asyncio.create_task(publish())
+    assert await asyncio.to_thread(first_wait_started.wait, 2)
+    second = asyncio.create_task(publish())
+    outcomes = await asyncio.gather(first, second)
+
+    assert sorted(outcomes) == ["busy", "published"]
+    assert wake_calls == 1
+    assert wait_calls == 1

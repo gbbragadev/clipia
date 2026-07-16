@@ -1,20 +1,30 @@
 from __future__ import annotations
 
 import math
-import time
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Callable, Literal
+from typing import Literal, Protocol
 
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings as app_settings
 from app.db.models import Job, JobDispatch
-from app.worker.execution_routing import ensure_dispatch_execution_target, send_wake_on_lan
+from app.worker.execution_routing import (
+    MAX_WAKE_WAIT_SECONDS,
+    ExecutionRoutingDependencies,
+    ensure_dispatch_execution_target,
+    notebook_fallback_routing_dependencies,
+)
 
 DispatchKind = Literal["generation", "rerender"]
+_BROKER_PUBLISH_LEASE = timedelta(minutes=2)
+_ROUTING_CLAIM_LEASE = _BROKER_PUBLISH_LEASE + timedelta(seconds=MAX_WAKE_WAIT_SECONDS)
+
+
+class DispatchSender(Protocol):
+    def __call__(self, dispatch: JobDispatch, *, task_id: str) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -85,12 +95,9 @@ async def publish_dispatch(
     session: AsyncSession,
     dispatch_id: uuid.UUID,
     *,
-    send: Callable[[JobDispatch], None] | Callable[..., None],
+    send: DispatchSender,
     allow_republish: bool = False,
-    redis_client=None,
-    wake_sender=None,
-    wait=None,
-    routing_settings=app_settings,
+    routing: ExecutionRoutingDependencies | None = None,
 ) -> str:
     """Publish a durable outbox row with one broker task id per attempt.
 
@@ -99,37 +106,12 @@ async def publish_dispatch(
     first consumer and rejects later task ids, while Celery retries of the winning
     task id remain resumable.
     """
-    if redis_client is None:
-
-        class UnavailableRedis:
-            def get(self, _key):
-                return None
-
-            def ttl(self, _key):
-                return -2
-
-        redis_client = UnavailableRedis()
-    if wake_sender is None:
-
-        def wake_sender():
-            return send_wake_on_lan(
-                routing_settings.DESKTOP_WOL_MAC,
-                routing_settings.DESKTOP_WOL_BROADCAST,
-            )
-
-    routed_dispatch = await ensure_dispatch_execution_target(
-        session,
-        dispatch_id,
-        redis_client=redis_client,
-        wake_sender=wake_sender,
-        wait=wait or time.sleep,
-        settings=routing_settings,
-    )
+    routing = routing or notebook_fallback_routing_dependencies(app_settings)
 
     now = datetime.now(timezone.utc)
     publisher_token = uuid.uuid4()
     broker_task_id = uuid.uuid4()
-    lease_until = now + timedelta(minutes=2)
+    lease_until = now + _ROUTING_CLAIM_LEASE
     allowed_states = {"pending", "published"} if allow_republish else {"pending"}
     claim_result = await session.execute(
         update(JobDispatch)
@@ -169,10 +151,25 @@ async def publish_dispatch(
             return "cancelled"
         return "busy"
 
-    # Ensure the callback observes the already committed routing decision even
-    # on dialects where UPDATE .. RETURNING does not refresh every mapped field.
-    dispatch.execution_target = routed_dispatch.execution_target
-    dispatch.route_decided_at = routed_dispatch.route_decided_at
+    # Only the transactional publisher-lease owner may perform the external
+    # wake/wait decision. The extended lease covers the bounded routing window;
+    # after the target is durable it shrinks back to the normal broker lease.
+    dispatch = await ensure_dispatch_execution_target(
+        session,
+        dispatch_id,
+        routing=routing,
+    )
+    broker_lease_until = datetime.now(timezone.utc) + _BROKER_PUBLISH_LEASE
+    lease_refresh = await session.execute(
+        update(JobDispatch)
+        .where(JobDispatch.id == dispatch_id, JobDispatch.publisher_token == publisher_token)
+        .values(publisher_lease_until=broker_lease_until)
+    )
+    if lease_refresh.rowcount != 1:
+        await session.rollback()
+        raise RuntimeError("dispatch publisher lease was lost during routing")
+    await session.commit()
+    dispatch.publisher_lease_until = broker_lease_until
 
     try:
         send(dispatch, task_id=str(broker_task_id))

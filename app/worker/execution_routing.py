@@ -3,7 +3,10 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+import time
+import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Literal, Protocol
 
@@ -13,20 +16,80 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.models import JobDispatch
 
 ExecutionTarget = Literal["desktop", "notebook"]
+MAX_WAKE_WAIT_SECONDS = 180.0
+WakeSender = Callable[[], bool | None]
+Waiter = Callable[[float], object]
+MonotonicClock = Callable[[], float]
+
+
+class DesktopHeartbeatStore(Protocol):
+    def get(self, key: str) -> str | bytes | None: ...
+
+    def ttl(self, key: str) -> int: ...
 
 
 class RoutingSettings(Protocol):
     DESKTOP_HEARTBEAT_KEY: str
     DESKTOP_HEARTBEAT_TTL_SECONDS: int
-    DESKTOP_WAKE_TIMEOUT_SECONDS: int
-    DESKTOP_HEARTBEAT_POLL_SECONDS: int
+    DESKTOP_WAKE_TIMEOUT_SECONDS: float
+    DESKTOP_HEARTBEAT_POLL_SECONDS: float
     RENDER_DESKTOP_QUEUE: str
     RENDER_NOTEBOOK_QUEUE: str
     DESKTOP_WOL_MAC: str
     DESKTOP_WOL_BROADCAST: str
 
 
-def _has_fresh_desktop_heartbeat(redis_client, settings: RoutingSettings) -> bool:
+@dataclass(frozen=True)
+class ExecutionRoutingDependencies:
+    redis_client: DesktopHeartbeatStore
+    wake_sender: WakeSender
+    wait: Waiter
+    settings: RoutingSettings
+    clock: MonotonicClock = time.monotonic
+
+
+class _UnavailableHeartbeatStore:
+    def get(self, _key: str) -> None:
+        return None
+
+    def ttl(self, _key: str) -> int:
+        return -2
+
+
+def _wake_disabled() -> bool:
+    return False
+
+
+def _unreachable_wait(_seconds: float) -> None:
+    return None
+
+
+def build_execution_routing_dependencies(
+    redis_client: DesktopHeartbeatStore,
+    settings: RoutingSettings,
+) -> ExecutionRoutingDependencies:
+    def wake_desktop() -> bool:
+        return send_wake_on_lan(settings.DESKTOP_WOL_MAC, settings.DESKTOP_WOL_BROADCAST)
+
+    return ExecutionRoutingDependencies(
+        redis_client=redis_client,
+        wake_sender=wake_desktop,
+        wait=time.sleep,
+        settings=settings,
+    )
+
+
+def notebook_fallback_routing_dependencies(settings: RoutingSettings) -> ExecutionRoutingDependencies:
+    """Compatibility dependency set for callers that have no routing infrastructure."""
+    return ExecutionRoutingDependencies(
+        redis_client=_UnavailableHeartbeatStore(),
+        wake_sender=_wake_disabled,
+        wait=_unreachable_wait,
+        settings=settings,
+    )
+
+
+def _has_fresh_desktop_heartbeat(redis_client: DesktopHeartbeatStore, settings: RoutingSettings) -> bool:
     try:
         raw_payload = redis_client.get(settings.DESKTOP_HEARTBEAT_KEY)
         ttl = int(redis_client.ttl(settings.DESKTOP_HEARTBEAT_KEY))
@@ -41,10 +104,12 @@ def _has_fresh_desktop_heartbeat(redis_client, settings: RoutingSettings) -> boo
 
 
 def choose_execution_target(
-    redis_client,
-    wake_sender: Callable[[], object],
-    wait: Callable[[float], object],
+    redis_client: DesktopHeartbeatStore,
+    wake_sender: WakeSender,
+    wait: Waiter,
     settings: RoutingSettings,
+    *,
+    clock: MonotonicClock = time.monotonic,
 ) -> ExecutionTarget:
     """Choose the desktop while its TTL-backed heartbeat is fresh, else wake and fall back."""
     if _has_fresh_desktop_heartbeat(redis_client, settings):
@@ -52,13 +117,14 @@ def choose_execution_target(
 
     if wake_sender() is False:
         return "notebook"
-    waited = 0.0
-    timeout = max(0.0, float(settings.DESKTOP_WAKE_TIMEOUT_SECONDS))
+    timeout = min(MAX_WAKE_WAIT_SECONDS, max(0.0, float(settings.DESKTOP_WAKE_TIMEOUT_SECONDS)))
     poll_interval = max(0.001, float(settings.DESKTOP_HEARTBEAT_POLL_SECONDS))
-    while waited < timeout:
-        duration = min(poll_interval, timeout - waited)
+    deadline = clock() + timeout
+    while (remaining := deadline - clock()) > 0:
+        duration = min(poll_interval, remaining)
         wait(duration)
-        waited += duration
+        if clock() > deadline:
+            break
         if _has_fresh_desktop_heartbeat(redis_client, settings):
             return "desktop"
     return "notebook"
@@ -80,20 +146,19 @@ def send_wake_on_lan(mac_address: str, broadcast: str, port: int = 9) -> bool:
     return True
 
 
-def execution_queue(target: ExecutionTarget, settings: RoutingSettings) -> str:
+def execution_queue(target: str | None, settings: RoutingSettings) -> str:
     if target == "desktop":
         return settings.RENDER_DESKTOP_QUEUE
-    return settings.RENDER_NOTEBOOK_QUEUE
+    if target == "notebook":
+        return settings.RENDER_NOTEBOOK_QUEUE
+    raise ValueError(f"unsupported execution target: {target!r}")
 
 
 async def ensure_dispatch_execution_target(
     session: AsyncSession,
-    dispatch_id,
+    dispatch_id: uuid.UUID,
     *,
-    redis_client,
-    wake_sender: Callable[[], object],
-    wait: Callable[[float], object],
-    settings: RoutingSettings,
+    routing: ExecutionRoutingDependencies,
 ) -> JobDispatch:
     """Persist the first target decision and always return the stored winner."""
     dispatch = await session.get(JobDispatch, dispatch_id, populate_existing=True)
@@ -104,10 +169,11 @@ async def ensure_dispatch_execution_target(
 
     target = await asyncio.to_thread(
         choose_execution_target,
-        redis_client,
-        wake_sender,
-        wait,
-        settings,
+        routing.redis_client,
+        routing.wake_sender,
+        routing.wait,
+        routing.settings,
+        clock=routing.clock,
     )
     decided_at = datetime.now(timezone.utc)
     await session.execute(

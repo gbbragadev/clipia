@@ -84,6 +84,7 @@ from app.utils.files import bytes_to_gb, cleanup_job_dir, get_job_dir, path_size
 from app.utils.locks import get_lock
 from app.utils.media_url import sign_media_url
 from app.utils.ratelimit import client_ip
+from app.worker.execution_routing import build_execution_routing_dependencies, execution_queue
 from app.worker.tasks import _send_admin_alert, dispatch_pipeline
 
 logger = logging.getLogger(__name__)
@@ -846,7 +847,7 @@ async def generate(
                 db,
                 dispatch_id,
                 send=_publish_generation,
-                redis_client=_redis,
+                routing=build_execution_routing_dependencies(_redis, settings),
             )
         except Exception:  # noqa: BLE001 - durable pending outbox is reconciled with the same operation claim
             await db.rollback()
@@ -2048,11 +2049,7 @@ async def render_video(
                 task_rerender_video.apply_async(
                     args=(job_id, str(operation_id), str(_dispatch.id), task_id),
                     task_id=task_id,
-                    queue=(
-                        settings.RENDER_DESKTOP_QUEUE
-                        if _dispatch.execution_target == "desktop"
-                        else settings.RENDER_NOTEBOOK_QUEUE
-                    ),
+                    queue=execution_queue(_dispatch.execution_target, settings),
                 )
             else:  # compatibility for pre-outbox queued-task adapters during rolling tests
                 task_rerender_video.delay(job_id, str(operation_id))
@@ -2062,7 +2059,7 @@ async def render_video(
                 db,
                 dispatch_id,
                 send=_publish_rerender,
-                redis_client=_redis,
+                routing=build_execution_routing_dependencies(_redis, settings),
             )
         except Exception:  # noqa: BLE001 - durable pending outbox will be replayed
             await db.rollback()
