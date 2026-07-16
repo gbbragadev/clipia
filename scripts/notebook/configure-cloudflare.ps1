@@ -17,7 +17,7 @@ $privateCredential = [string](Get-RequiredConfigValue -Config $config -Name 'Clo
 $configPath = [string](Get-RequiredConfigValue -Config $config -Name 'CloudflareConfigPath')
 $hosts = $config.CloudflareHosts
 if ($hosts -isnot [hashtable]) { throw 'CloudflareHosts precisa ser um hashtable.' }
-foreach ($key in @('Clipia', 'ClipiaApi', 'Traco', 'Status')) {
+foreach ($key in @('Clipia', 'ClipiaWww', 'ClipiaApi', 'Traco', 'TracoWww', 'Status')) {
     if ([string]::IsNullOrWhiteSpace([string]$hosts[$key]) -or [string]$hosts[$key] -notmatch '^[A-Za-z0-9.-]+$') {
         throw "Hostname Cloudflare invalido: $key"
     }
@@ -43,15 +43,22 @@ no-autoupdate: true
 ingress:
   - hostname: $($hosts.Clipia)
     service: http://127.0.0.1:3003
+  - hostname: $($hosts.ClipiaWww)
+    service: http://127.0.0.1:3003
   - hostname: $($hosts.ClipiaApi)
     service: http://127.0.0.1:8005
   - hostname: $($hosts.Traco)
-    path: /app*
+    path: ^/app(/.*)?$
     service: http://127.0.0.1:3010
   - hostname: $($hosts.Traco)
     service: http://127.0.0.1:3011
+  - hostname: $($hosts.TracoWww)
+    path: ^/app(/.*)?$
+    service: http://127.0.0.1:3010
+  - hostname: $($hosts.TracoWww)
+    service: http://127.0.0.1:3011
   - hostname: $($hosts.Status)
-    path: /kindle*
+    path: ^/kindle(/.*)?$
     service: http_status:404
   - hostname: $($hosts.Status)
     service: http://127.0.0.1:8000

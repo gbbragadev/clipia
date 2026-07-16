@@ -28,8 +28,10 @@
     CloudflareConfigPath = 'C:\ProgramData\ClipiaAlwaysOn\cloudflared\config.yml'
     CloudflareHosts = @{
         Clipia = 'clipia.example.com'
+        ClipiaWww = 'www.clipia.example.com'
         ClipiaApi = 'api.clipia.example.com'
         Traco = 'traco.example.com'
+        TracoWww = 'www.traco.example.com'
         Status = 'status.example.com'
     }
 

@@ -91,10 +91,12 @@ def test_private_runtime_paths_are_explicit_and_outside_repositories() -> None:
 
 def test_cloudflare_denies_kindle_before_status_catchall() -> None:
     source = read("configure-cloudflare.ps1")
-    deny = source.index("path: /kindle*")
+    deny = source.index("path: ^/kindle(/.*)?$")
     status = source.index("service: http://127.0.0.1:8000")
     assert deny < status
     assert "http_status:404" in source
+    assert source.count("path: ^/app(/.*)?$") == 2
+    assert "ClipiaWww" in source and "TracoWww" in source
     for forbidden in (":5432", ":5435", ":6379", ":6382", ":8010", ":8090", ":445"):
         assert forbidden not in source
 
