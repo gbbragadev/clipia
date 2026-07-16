@@ -231,6 +231,7 @@ def test_smoke_is_read_only_by_default_and_public_kindle_is_negative() -> None:
     assert "$PSCmdlet.ShouldProcess" in source
     assert "PublicStatusUrl" in source and "/kindle" in source
     assert "ExpectedStatus 404" in source
+    assert "foreach ($kindleAttempt in 1..2)" in source
     assert "150GB" in source
     assert "desktop-heartbeat" in source and "ExpectedStatus 200" in source
     assert "ExpectedStatus 503" in source and "ExpectedBodyValue 'unhealthy'" in source

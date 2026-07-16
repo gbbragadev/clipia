@@ -72,15 +72,26 @@ if ($AllowRenderTest) {
 Test-Http -Name 'backup-and-restore-age' -Url ([string]$smoke.BackupHealthUrl) -ExpectedStatus 200 -ExpectedBodyValue 'healthy'
 Test-Http -Name 'disk-companion' -Url ([string]$smoke.DiskHealthUrl) -ExpectedStatus 200 -ExpectedBodyValue 'healthy'
 
-try {
-    $kindle = Invoke-WebRequest -UseBasicParsing -Uri ([string]$smoke.LocalKindleUrl) -TimeoutSec 10
-    $forbidden = @('http://', 'https://', '127.0.0.1', '100.64.', 'token', '/api/', 'raw-error') |
-        Where-Object { $kindle.Content.Contains($_) }
-    Add-Result 'kindle-local' ($kindle.StatusCode -eq 200 -and $forbidden.Count -eq 0) `
-        $(if ($forbidden.Count -eq 0) { 'ok' } else { 'forbidden-content' })
-} catch {
-    Add-Result 'kindle-local' $false 'request-failed'
+$kindlePassed = $false
+$kindleDetail = 'request-failed'
+foreach ($kindleAttempt in 1..2) {
+    try {
+        $kindle = Invoke-WebRequest -UseBasicParsing -Uri ([string]$smoke.LocalKindleUrl) -TimeoutSec 10
+        $forbidden = @('http://', 'https://', '127.0.0.1', '100.64.', 'token', '/api/', 'raw-error') |
+            Where-Object { $kindle.Content.Contains($_) }
+        if ($forbidden.Count -gt 0) {
+            $kindleDetail = 'forbidden-content'
+            break
+        }
+        $kindlePassed = $kindle.StatusCode -eq 200
+        $kindleDetail = $(if ($kindlePassed) { 'ok' } else { 'unexpected-response' })
+        if ($kindlePassed) { break }
+    } catch {
+        $kindleDetail = 'request-failed'
+    }
+    if ($kindleAttempt -lt 2) { Start-Sleep -Seconds 1 }
 }
+Add-Result 'kindle-local' $kindlePassed $kindleDetail
 
 $PublicStatusUrl = ([string]$smoke.PublicStatusUrl).TrimEnd('/')
 Test-Http -Name 'kindle-public-denied' -Url "$PublicStatusUrl/kindle" -ExpectedStatus 404
