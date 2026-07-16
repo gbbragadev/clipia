@@ -233,7 +233,7 @@ if (Test-Path -LiteralPath $download) { throw "Destino ja existe: $download" }
 
 & rclone.exe copy $remote $download --immutable --checksum --config $config.RcloneConfigPath
 if ($LASTEXITCODE -ne 0) { throw "Download do Drive falhou (exit=$LASTEXITCODE)." }
-& rclone.exe cryptcheck $download $remote --one-way --config $config.RcloneConfigPath
+& rclone.exe cryptcheck $download $remote --config $config.RcloneConfigPath
 if ($LASTEXITCODE -ne 0) { throw "cryptcheck falhou (exit=$LASTEXITCODE)." }
 
 $marker = Get-Content -LiteralPath (Join-Path $download '.offsite-verified.json') -Raw | ConvertFrom-Json
