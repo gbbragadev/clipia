@@ -192,6 +192,7 @@ async def app(test_db, monkeypatch):
     fake_redis = FakeRedis()
     dispatch_pipeline = MagicMock()
     rerender_task = SimpleNamespace(delay=MagicMock())
+    rerender_task.apply_async = MagicMock(side_effect=lambda **kwargs: rerender_task.delay(*kwargs["args"][:2]))
 
     monkeypatch.setattr(api_routes, "_redis", fake_redis)
     monkeypatch.setattr(worker_tasks, "_redis", fake_redis)

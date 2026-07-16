@@ -9,12 +9,14 @@ from datetime import datetime, timezone
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import Job, JobDispatch
+from app.db.models import Job, JobDispatch, User
 from app.services.dispatch_outbox import DispatchPayload, create_dispatch, publish_dispatch
 from app.worker import tasks as worker_tasks
 from app.worker.celery_app import celery_app
@@ -27,7 +29,7 @@ from app.worker.execution_routing import (
 
 
 class HeartbeatRedis:
-    def __init__(self, payload: dict | None = None, ttl: int = -2):
+    def __init__(self, payload: dict[str, object] | None = None, ttl: int = -2) -> None:
         self.payload = json.dumps(payload) if payload is not None else None
         self.current_ttl = ttl
 
@@ -49,8 +51,8 @@ class MonotonicClock:
         self.current += seconds
 
 
-def routing_settings(**overrides):
-    values = {
+def routing_settings(**overrides: object) -> SimpleNamespace:
+    values: dict[str, object] = {
         "DESKTOP_HEARTBEAT_KEY": "clipia:workers:desktop",
         "DESKTOP_HEARTBEAT_TTL_SECONDS": 90,
         "DESKTOP_WAKE_TIMEOUT_SECONDS": 180,
@@ -79,7 +81,7 @@ def routing_dependencies(
     )
 
 
-def test_fresh_desktop_heartbeat_selects_desktop_without_wake_or_wait():
+def test_fresh_desktop_heartbeat_selects_desktop_without_wake_or_wait() -> None:
     redis_client = HeartbeatRedis({"target": "desktop", "hostname": "render-pc"}, ttl=75)
     wake_calls: list[bool] = []
     waits: list[float] = []
@@ -96,7 +98,7 @@ def test_fresh_desktop_heartbeat_selects_desktop_without_wake_or_wait():
     assert waits == []
 
 
-def test_stale_desktop_heartbeat_sends_one_wake_and_waits_no_more_than_timeout():
+def test_stale_desktop_heartbeat_sends_one_wake_and_waits_no_more_than_timeout() -> None:
     redis_client = HeartbeatRedis({"target": "desktop", "hostname": "render-pc"}, ttl=-1)
     wake_calls: list[bool] = []
     waits: list[float] = []
@@ -120,7 +122,7 @@ def test_stale_desktop_heartbeat_sends_one_wake_and_waits_no_more_than_timeout()
     assert all(0 < seconds <= 30 for seconds in waits)
 
 
-def test_wake_wait_uses_monotonic_deadline_capped_at_180_seconds():
+def test_wake_wait_uses_monotonic_deadline_capped_at_180_seconds() -> None:
     redis_client = HeartbeatRedis(None, ttl=-2)
     clock = MonotonicClock()
     waits: list[float] = []
@@ -142,7 +144,7 @@ def test_wake_wait_uses_monotonic_deadline_capped_at_180_seconds():
     assert clock.current == 180
 
 
-def test_blocking_waiter_cannot_hold_routing_past_the_deadline():
+def test_blocking_waiter_cannot_hold_routing_past_the_deadline() -> None:
     redis_client = HeartbeatRedis(None, ttl=-2)
     release_waiter = threading.Event()
 
@@ -167,7 +169,7 @@ def test_blocking_waiter_cannot_hold_routing_past_the_deadline():
     assert time.monotonic() - started < 0.5
 
 
-def test_desktop_heartbeat_that_appears_after_wake_is_selected():
+def test_desktop_heartbeat_that_appears_after_wake_is_selected() -> None:
     redis_client = HeartbeatRedis(None, ttl=-2)
     wake_calls: list[bool] = []
     waits: list[float] = []
@@ -192,7 +194,7 @@ def test_desktop_heartbeat_that_appears_after_wake_is_selected():
     assert waits == [30]
 
 
-def test_execution_queue_uses_exact_target_queue_names():
+def test_execution_queue_uses_exact_target_queue_names() -> None:
     configured = routing_settings()
 
     assert execution_queue("desktop", configured) == "render.desktop"
@@ -200,7 +202,10 @@ def test_execution_queue_uses_exact_target_queue_names():
 
 
 @pytest.mark.asyncio
-async def test_existing_dispatch_target_bypasses_heartbeat_wake_and_debit(db_session, verified_user):
+async def test_existing_dispatch_target_bypasses_heartbeat_wake_and_debit(
+    db_session: AsyncSession,
+    verified_user: User,
+) -> None:
     job = Job(
         user_id=verified_user.id,
         topic="Immutable route",
@@ -249,7 +254,10 @@ async def test_existing_dispatch_target_bypasses_heartbeat_wake_and_debit(db_ses
 
 
 @pytest.mark.asyncio
-async def test_new_dispatch_persists_one_notebook_decision(db_session, verified_user):
+async def test_new_dispatch_persists_one_notebook_decision(
+    db_session: AsyncSession,
+    verified_user: User,
+) -> None:
     job = Job(
         user_id=verified_user.id,
         topic="Notebook fallback",
@@ -306,7 +314,7 @@ async def test_new_dispatch_persists_one_notebook_decision(db_session, verified_
     assert reused.route_decided_at == decided_at
 
 
-def test_job_dispatch_target_constraint_accepts_only_supported_targets():
+def test_job_dispatch_target_constraint_accepts_only_supported_targets() -> None:
     constraints = {
         constraint.name: str(constraint.sqltext)
         for constraint in JobDispatch.__table__.constraints
@@ -318,7 +326,9 @@ def test_job_dispatch_target_constraint_accepts_only_supported_targets():
     )
 
 
-def test_execution_target_migration_emits_reversible_postgres_ddl(monkeypatch):
+def test_execution_target_migration_emits_reversible_postgres_ddl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     migration_path = (
         Path(__file__).parents[1] / "alembic" / "versions" / "20260716_0001_job_dispatch_execution_target.py"
     )
@@ -345,7 +355,10 @@ def test_execution_target_migration_emits_reversible_postgres_ddl(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_publish_persists_route_before_the_broker_callback(db_session, verified_user):
+async def test_publish_persists_route_before_the_broker_callback(
+    db_session: AsyncSession,
+    verified_user: User,
+) -> None:
     job = Job(
         user_id=verified_user.id,
         topic="Route before broker",
@@ -387,7 +400,9 @@ async def test_publish_persists_route_before_the_broker_callback(db_session, ver
     assert observed[0][1] is not None
 
 
-def test_generation_pipeline_routes_every_signature_to_persisted_queue(monkeypatch):
+def test_generation_pipeline_routes_every_signature_to_persisted_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     captured = []
 
     class Pipeline:
@@ -409,8 +424,8 @@ def test_generation_pipeline_routes_every_signature_to_persisted_queue(monkeypat
     assert [signature.options.get("queue") for signature in captured] == ["render.desktop"] * 8
 
 
-def test_rerender_routes_to_persisted_queue(monkeypatch):
-    calls: list[dict] = []
+def test_rerender_routes_to_persisted_queue(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict[str, object]] = []
     redis_client = SimpleNamespace(delete=lambda *_args: None, hset=lambda *_args, **_kwargs: None)
     monkeypatch.setattr(worker_tasks, "_redis", redis_client)
     monkeypatch.setattr(
@@ -433,7 +448,7 @@ def test_rerender_routes_to_persisted_queue(monkeypatch):
     assert calls[0]["queue"] == "render.notebook"
 
 
-def test_beat_reconcile_and_cleanup_work_is_routed_to_control_queue():
+def test_beat_reconcile_and_cleanup_work_is_routed_to_control_queue() -> None:
     control_tasks = {
         "cleanup_old_jobs",
         "cleanup_orphan_files",
@@ -450,8 +465,17 @@ def test_beat_reconcile_and_cleanup_work_is_routed_to_control_queue():
         assert celery_app.conf.task_routes[task_name]["queue"] == "control"
 
 
+def test_rerender_route_has_no_unrouted_delay_fallback() -> None:
+    route_source = Path("app/api/routes.py").read_text(encoding="utf-8")
+
+    assert "task_rerender_video.delay(" not in route_source
+
+
 @pytest.mark.asyncio
-async def test_concurrent_publishers_share_one_transactional_route_decision(test_db, verified_user):
+async def test_concurrent_publishers_share_one_transactional_route_decision(
+    test_db: dict[str, Any],
+    verified_user: User,
+) -> None:
     async with test_db["session_factory"]() as setup:
         job = Job(
             user_id=verified_user.id,

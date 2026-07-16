@@ -822,7 +822,7 @@ async def generate(
                 ),
             )
 
-        def _publish_generation(_dispatch, *, task_id: str) -> None:
+        def _publish_generation(_dispatch: JobDispatch, *, task_id: str) -> None:
             payload = _dispatch.payload
             dispatch_pipeline(
                 job_id,
@@ -2044,15 +2044,12 @@ async def render_video(
                 ),
             )
 
-        def _publish_rerender(_dispatch, *, task_id: str) -> None:
-            if hasattr(task_rerender_video, "apply_async"):
-                task_rerender_video.apply_async(
-                    args=(job_id, str(operation_id), str(_dispatch.id), task_id),
-                    task_id=task_id,
-                    queue=execution_queue(_dispatch.execution_target, settings),
-                )
-            else:  # compatibility for pre-outbox queued-task adapters during rolling tests
-                task_rerender_video.delay(job_id, str(operation_id))
+        def _publish_rerender(_dispatch: JobDispatch, *, task_id: str) -> None:
+            task_rerender_video.apply_async(
+                args=(job_id, str(operation_id), str(_dispatch.id), task_id),
+                task_id=task_id,
+                queue=execution_queue(_dispatch.execution_target, settings),
+            )
 
         try:
             publish_outcome = await publish_dispatch(
