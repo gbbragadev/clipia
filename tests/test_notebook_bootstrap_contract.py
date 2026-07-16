@@ -36,7 +36,8 @@ def test_bootstrap_is_per_user_noninteractive_and_ac_only() -> None:
     assert "memory=6GB" in source
     assert "processors=4" in source
     assert "wsl.exe --import" in source
-    assert "Start-Process" in source and "-Credential" in source
+    assert "Register-ScheduledTask" in source and "-LogonType Password" in source
+    assert "Start-Process" not in source
     assert "systemd=true" in source
     assert "docker-ce" in source and "docker-compose-plugin" in source
     assert "standby-timeout-ac" in source
@@ -50,10 +51,12 @@ def test_bootstrap_is_per_user_noninteractive_and_ac_only() -> None:
     assert "(OI)(CI)(M)" in source
     assert "*S-1-5-32-544:(OI)(CI)(F)" in source
     assert "Add-DenyInteractiveLogonRights" in source
-    assert "Remove-DenyInteractiveLogonRights" in source
+    assert "Add-BatchLogonRight" in source
     assert "finally" in source
     assert "SeDenyInteractiveLogonRight" in read("common.ps1")
     assert "SeDenyRemoteInteractiveLogonRight" in read("common.ps1")
+    assert "SeBatchLogonRight" in read("common.ps1")
+    assert "0x00000810" in read("common.ps1")
 
 
 def test_startup_tasks_run_without_login_and_restart() -> None:

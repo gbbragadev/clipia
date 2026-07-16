@@ -33,26 +33,77 @@ $logPath = Join-Path $RuntimeRoot 'logs\bootstrap.jsonl'
 function Invoke-AsServiceAccount {
     param(
         [Parameter(Mandatory = $true)][pscredential]$Credential,
-        [Parameter(Mandatory = $true)][string]$ScriptText
+        [Parameter(Mandatory = $true)][string]$ScriptText,
+        [int]$TimeoutSeconds = 1800
     )
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($ScriptText))
     $runId = [Guid]::NewGuid().ToString('N')
+    $taskName = "AlwaysOn-Bootstrap-$runId"
+    $scriptPath = Join-Path $RuntimeRoot "service-run-$runId.ps1"
     $stdout = Join-Path $RuntimeRoot "service-run-$runId.out"
     $stderr = Join-Path $RuntimeRoot "service-run-$runId.err"
+    $resultPath = Join-Path $RuntimeRoot "service-run-$runId.json"
     New-Item -ItemType Directory -Path $RuntimeRoot -Force | Out-Null
+    $payload = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($ScriptText))
+    $stdoutLiteral = ConvertTo-PowerShellLiteral $stdout
+    $stderrLiteral = ConvertTo-PowerShellLiteral $stderr
+    $resultLiteral = ConvertTo-PowerShellLiteral $resultPath
+    $wrapper = @"
+`$ErrorActionPreference = 'Stop'
+`$stdout = $stdoutLiteral
+`$stderr = $stderrLiteral
+`$resultPath = $resultLiteral
+try {
+    `$scriptText = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('$payload'))
+    `$script = [scriptblock]::Create(`$scriptText)
+    `$global:LASTEXITCODE = 0
+    `$output = @(& `$script 2>&1 | ForEach-Object { [string]`$_ })
+    [IO.File]::WriteAllLines(`$stdout, [string[]]`$output, [Text.UTF8Encoding]::new(`$false))
+    `$exitCode = if (`$null -eq `$LASTEXITCODE) { 0 } else { [int]`$LASTEXITCODE }
+    `$result = [ordered]@{ exit_code = `$exitCode }
+}
+catch {
+    `$exitCode = 1
+    [IO.File]::WriteAllText(`$stderr, `$_.Exception.ToString(), [Text.UTF8Encoding]::new(`$false))
+    `$result = [ordered]@{ exit_code = 1 }
+}
+[IO.File]::WriteAllText(`$resultPath, (`$result | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new(`$false))
+exit `$exitCode
+"@
+    [IO.File]::WriteAllText($scriptPath, $wrapper, [Text.UTF8Encoding]::new($false))
     try {
-        $process = Start-Process -FilePath 'powershell.exe' -Credential $Credential -LoadUserProfile `
-            -WindowStyle Hidden -Wait -PassThru -ArgumentList @(
-                '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded
-            ) -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-        if ($process.ExitCode -ne 0) {
-            throw "Comando no contexto da conta de servico falhou (exit=$($process.ExitCode))."
+        $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $scriptPath
+        $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arguments
+        $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddHours(1)
+        $principal = New-ScheduledTaskPrincipal -UserId $Credential.UserName -LogonType Password -RunLevel Limited
+        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds $TimeoutSeconds)
+        $definition = New-ScheduledTask -Action $action -Trigger $trigger -Principal $principal -Settings $settings
+        $taskPassword = $Credential.GetNetworkCredential().Password
+        Register-ScheduledTask -TaskName $taskName -InputObject $definition -User $Credential.UserName `
+            -Password $taskPassword -Force | Out-Null
+        Start-ScheduledTask -TaskName $taskName
+
+        $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+        while (-not (Test-Path -LiteralPath $resultPath) -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 2
+        }
+        if (-not (Test-Path -LiteralPath $resultPath)) {
+            $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            throw "Comando da conta de servico excedeu ${TimeoutSeconds}s (state=$($task.State))."
+        }
+        $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
+        if ([int]$result.exit_code -ne 0) {
+            $detail = if (Test-Path -LiteralPath $stderr) { Get-Content -LiteralPath $stderr -Raw } else { '' }
+            throw "Comando no contexto da conta de servico falhou (exit=$($result.exit_code)). $detail"
         }
         if (Test-Path -LiteralPath $stdout) {
             return @(Get-Content -LiteralPath $stdout -ErrorAction SilentlyContinue)
         }
-    } finally {
-        Remove-Item -LiteralPath $stdout, $stderr -Force -ErrorAction SilentlyContinue
+    }
+    finally {
+        $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        if ($task -and $task.State -eq 'Running') { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue }
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $scriptPath, $stdout, $stderr, $resultPath -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -65,13 +116,12 @@ if (-not $existingAccount -and $PSCmdlet.ShouldProcess($serviceAccount, 'Criar c
     Write-StructuredLog -Path $logPath -Event 'service-account' -Outcome 'created' -Data @{ account = $serviceAccount }
 }
 $servicePrincipal = "$env:COMPUTERNAME\$serviceAccount"
-$accountWasExisting = $null -ne $existingAccount
-try {
-    # Start-Process -Credential uses an interactive logon token. Existing hardened
-    # accounts therefore need the deny rights removed only for this bootstrap window.
-    if ($accountWasExisting -and $PSCmdlet.ShouldProcess($servicePrincipal, 'Remover temporariamente bloqueio de login durante o bootstrap')) {
-        Remove-DenyInteractiveLogonRights -AccountName $servicePrincipal
-    }
+if ($PSCmdlet.ShouldProcess($servicePrincipal, 'Conceder logon em lote para tarefas sem usuario conectado')) {
+    Add-BatchLogonRight -AccountName $servicePrincipal
+}
+if ($PSCmdlet.ShouldProcess($servicePrincipal, 'Negar login local e RDP para a conta de servico')) {
+    Add-DenyInteractiveLogonRights -AccountName $servicePrincipal
+}
 
 foreach ($repository in @($clipiaRoot, $tracoRoot, $statusRoot)) {
     if (-not $WhatIfPreference -and -not (Test-Path -LiteralPath $repository -PathType Container)) {
@@ -145,7 +195,7 @@ if ($distroList -notcontains $DistroName) {
         $installLiteral = ConvertTo-PowerShellLiteral (Join-Path $wslInstallRoot $DistroName)
         $rootFsLiteral = ConvertTo-PowerShellLiteral ([IO.Path]::GetFullPath($ubuntuRootFs))
         Invoke-AsServiceAccount -Credential $credential -ScriptText (
-            "& wsl.exe --import $distroLiteral $installLiteral $rootFsLiteral --version 2; exit `$LASTEXITCODE"
+            "& wsl.exe --import $distroLiteral $installLiteral $rootFsLiteral --version 2"
         ) | Out-Null
         Write-StructuredLog -Path $logPath -Event 'wsl-import' -Outcome 'created' -Data @{ distro = $DistroName }
     }
@@ -179,12 +229,12 @@ if ($PSCmdlet.ShouldProcess($DistroName, 'Habilitar systemd e instalar Docker En
     $bootstrapEncoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($linuxBootstrap))
     $distroLiteral = ConvertTo-PowerShellLiteral $DistroName
     Invoke-AsServiceAccount -Credential $credential -ScriptText (
-        "& wsl.exe -d $distroLiteral -u root --exec bash -lc 'echo $bootstrapEncoded | base64 -d | bash'; exit `$LASTEXITCODE"
+        "& wsl.exe -d $distroLiteral -u root --exec bash -lc 'echo $bootstrapEncoded | base64 -d | bash'"
     ) | Out-Null
     Invoke-AsServiceAccount -Credential $credential -ScriptText "& wsl.exe --terminate $distroLiteral" | Out-Null
     Start-Sleep -Seconds 2
     Invoke-AsServiceAccount -Credential $credential -ScriptText (
-        "& wsl.exe -d $distroLiteral -u root --exec systemctl start docker; exit `$LASTEXITCODE"
+        "& wsl.exe -d $distroLiteral -u root --exec systemctl start docker"
     ) | Out-Null
 }
 
@@ -199,15 +249,6 @@ $tailscale = Get-Service -Name 'Tailscale' -ErrorAction SilentlyContinue
 if ($tailscale -and $PSCmdlet.ShouldProcess('Tailscale', 'Configurar inicio automatico e iniciar')) {
     Set-Service -Name 'Tailscale' -StartupType Automatic
     if ($tailscale.Status -ne 'Running') { Start-Service -Name 'Tailscale' }
-}
-
-} finally {
-    # A conta nunca fica interativa depois de sucesso ou falha. Em -WhatIf,
-    # ShouldProcess mantem as duas alteracoes apenas como simulacao.
-    if ((Get-LocalUser -Name $serviceAccount -ErrorAction SilentlyContinue) -and
-        $PSCmdlet.ShouldProcess($servicePrincipal, 'Negar login local e RDP para a conta de servico')) {
-        Add-DenyInteractiveLogonRights -AccountName $servicePrincipal
-    }
 }
 
 Write-StructuredLog -Path $logPath -Event 'bootstrap' -Outcome 'complete' -Data @{

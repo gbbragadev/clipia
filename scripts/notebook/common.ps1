@@ -102,7 +102,9 @@ public static class AlwaysOnLsaRights {
         var attributes = new LSA_OBJECT_ATTRIBUTES();
         attributes.Length = (UInt32)Marshal.SizeOf(typeof(LSA_OBJECT_ATTRIBUTES));
         IntPtr handle;
-        UInt32 status = LsaOpenPolicy(IntPtr.Zero, ref attributes, 0x00000800, out handle);
+        // LsaAddAccountRights creates the account's policy object on first use.
+        // The handle therefore needs POLICY_LOOKUP_NAMES | POLICY_CREATE_ACCOUNT.
+        UInt32 status = LsaOpenPolicy(IntPtr.Zero, ref attributes, 0x00000810, out handle);
         if (status != 0) throw new Win32Exception((int)LsaNtStatusToWinError(status));
         var values = new LSA_UNICODE_STRING[rights.Length];
         try {
@@ -133,6 +135,15 @@ function Add-DenyInteractiveLogonRights {
         [Security.Principal.SecurityIdentifier]
     ).Value
     [AlwaysOnLsaRights]::Add($sid, @('SeDenyInteractiveLogonRight', 'SeDenyRemoteInteractiveLogonRight'))
+}
+
+function Add-BatchLogonRight {
+    param([Parameter(Mandatory = $true)][string]$AccountName)
+    Initialize-AlwaysOnLsaRights
+    $sid = ([Security.Principal.NTAccount]$AccountName).Translate(
+        [Security.Principal.SecurityIdentifier]
+    ).Value
+    [AlwaysOnLsaRights]::Add($sid, @('SeBatchLogonRight'))
 }
 
 function Remove-DenyInteractiveLogonRights {
