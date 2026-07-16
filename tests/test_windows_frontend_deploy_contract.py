@@ -51,8 +51,21 @@ def test_runtime_launcher_reads_active_pointer_and_keeps_legacy_fallback():
 
     assert "frontend-active-build.txt" in launcher
     assert '$activeDistDir = ".next"' in launcher
-    assert "$env:NEXT_DIST_DIR = $activeDistDir" in launcher
-    assert "npm.cmd run start -- -p 3003" in launcher
+    assert "Prepare-FrontendStandaloneRuntime" in launcher
+    assert '$env:PORT = "3003"' in launcher
+    assert "node.exe $runtime.ServerPath" in launcher
+
+
+def test_standalone_runtime_snapshots_assets_and_rejects_unsafe_paths():
+    runtime = _script("_frontend-standalone-runtime.ps1")
+
+    assert 'Join-Path $standaloneRoot "server.js"' in runtime
+    assert 'Join-Path $resolvedBuild "static"' in runtime
+    assert 'Join-Path $FrontendRoot "public"' in runtime
+    assert "Copy-Item -LiteralPath $staticSource" in runtime
+    assert "Copy-Item -LiteralPath $publicSource" in runtime
+    assert "NEXT_DIST_DIR escaped frontend root" in runtime
+    assert "Standalone distDir escaped runtime root" in runtime
 
 
 def test_windows_service_uses_pointer_aware_launcher():
@@ -75,7 +88,12 @@ def test_production_boot_stops_old_pointer_aware_loop_before_port_owner():
 @pytest.mark.skipif(shutil.which("powershell") is None, reason="PowerShell parser unavailable")
 @pytest.mark.parametrize(
     "script_name",
-    ["restart-frontend.ps1", "_run-frontend.ps1", "_run-frontend-once.ps1"],
+    [
+        "restart-frontend.ps1",
+        "_frontend-standalone-runtime.ps1",
+        "_run-frontend.ps1",
+        "_run-frontend-once.ps1",
+    ],
 )
 def test_powershell_scripts_parse(script_name):
     path = REPO_ROOT / "scripts" / script_name
