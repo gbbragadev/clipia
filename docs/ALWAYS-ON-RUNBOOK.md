@@ -49,11 +49,11 @@ Copie `scripts/notebook/always-on.config.example.psd1` para
 servico. Copie `scripts/notebook/docker.env.example` ao lado como `docker.env`
 e substitua as senhas dos bancos. Nenhum desses arquivos pertence ao Git.
 
-A conta de servico e impedida de fazer login local e RDP. O bootstrap remove
-esses direitos apenas durante operacoes que exigem `Start-Process -Credential`
-e os recoloca em `finally`. Para rotacionar a senha: pare `AlwaysOn-*`, altere a
-senha do usuario local, atualize o PSD1 e execute novamente
-`install-startup-tasks.ps1`. Nunca habilite login automatico.
+A conta de servico e impedida de fazer login local e RDP, mas recebe o direito
+de logon em lote. O bootstrap executa operacoes no perfil dela por tarefas
+temporarias sem trigger, com IPC privado e cleanup verificado. Para rotacionar
+a senha: pare `AlwaysOn-*`, altere a senha do usuario local, atualize o PSD1 e
+execute novamente `install-startup-tasks.ps1`. Nunca habilite login automatico.
 
 Configure o `rclone crypt` fora dos repositorios. O runtime usa
 `RCLONE_CRYPT_REMOTE`, por exemplo `gdrive-crypt:always-on`, nunca o remote puro:
