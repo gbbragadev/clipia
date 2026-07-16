@@ -224,6 +224,8 @@ def test_data_task_keeps_wsl_alive_while_docker_is_healthy() -> None:
 
 def test_smoke_is_read_only_by_default_and_public_kindle_is_negative() -> None:
     source = read("smoke-always-on.ps1")
+    assert "$config.ContainsKey('TaskPrefix')" in source
+    assert "[string]$config['TaskPrefix']" in source
     assert "[switch]$AllowRenderTest" in source
     assert "if ($AllowRenderTest)" in source
     assert "$PSCmdlet.ShouldProcess" in source

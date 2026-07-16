@@ -12,7 +12,11 @@ $config = Import-PowerShellDataFile -LiteralPath $resolvedSecrets
 $smoke = $config.Smoke
 if ($smoke -isnot [hashtable]) { throw 'Secao Smoke obrigatoria no PSD1 privado.' }
 $serviceAccount = [string](Get-RequiredConfigValue -Config $config -Name 'ServiceAccount')
-$taskPrefix = if ($config.TaskPrefix) { [string]$config.TaskPrefix } else { 'AlwaysOn' }
+$taskPrefix = if ($config.ContainsKey('TaskPrefix') -and $config['TaskPrefix']) {
+    [string]$config['TaskPrefix']
+} else {
+    'AlwaysOn'
+}
 $results = [System.Collections.Generic.List[object]]::new()
 $lastBoot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
 
