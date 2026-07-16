@@ -132,11 +132,49 @@ com o tunnel retirado do ar, use o backup local verificado abaixo. Os dumps de
 seguranca pre-restore permitem voltar ao estado imediatamente anterior:
 
 ```powershell
+$ErrorActionPreference = 'Stop'
+function Assert-NativeSuccess([string]$Operation) {
+  if ($LASTEXITCODE -ne 0) {
+    throw "$Operation falhou (exit=$LASTEXITCODE)."
+  }
+}
+function Assert-NonEmptyFile([string]$Path, [string]$Label) {
+  $item = Get-Item -LiteralPath $Path -ErrorAction Stop
+  if ($item.Length -le 0) { throw "$Label esta vazio: $Path" }
+}
+
 $config = Import-PowerShellDataFile $private
+$remoteRoot = "$(([string]$config.Environment.RCLONE_CRYPT_REMOTE).TrimEnd('/'))/service-backups/daily"
 $backup = Get-ChildItem $config.BackupRoot -Directory |
   Where-Object { Test-Path (Join-Path $_.FullName '.offsite-verified.json') } |
   Sort-Object Name -Descending | Select-Object -First 1
 if (-not $backup) { throw 'Nenhum backup verificado.' }
+
+$markerPath = Join-Path $backup.FullName '.offsite-verified.json'
+$marker = Get-Content -LiteralPath $markerPath -Raw | ConvertFrom-Json
+$expectedRemote = "$remoteRoot/$($backup.Name)"
+if ($backup.Name -notmatch '^\d{8}T\d{6}Z$' -or
+    $marker.version -ne $backup.Name -or $marker.remote_path -ne $expectedRemote) {
+  throw 'O marcador local nao corresponde a versao e ao destino remoto esperados.'
+}
+$clipiaDump = Join-Path $backup.FullName 'clipia.dump'
+$tracoDump = Join-Path $backup.FullName 'traco.dump'
+$statusBackup = Join-Path $backup.FullName 'status-page.sqlite'
+$sampleProject = Join-Path $backup.FullName 'sample-project'
+Assert-NonEmptyFile $clipiaDump 'Dump Clipia'
+Assert-NonEmptyFile $tracoDump 'Dump Traco'
+Assert-NonEmptyFile $statusBackup 'Backup status-page'
+if (-not (Test-Path -LiteralPath $sampleProject -PathType Container) -or
+    @(Get-ChildItem -LiteralPath $sampleProject -File -Recurse).Count -eq 0) {
+  throw 'Projeto amostral ausente ou vazio.'
+}
+& pg_restore.exe --list $clipiaDump | Out-Null
+Assert-NativeSuccess 'Validacao do dump Clipia'
+& pg_restore.exe --list $tracoDump | Out-Null
+Assert-NativeSuccess 'Validacao do dump Traco'
+$sqliteCheck = @(& sqlite3.exe $statusBackup 'PRAGMA quick_check;')
+Assert-NativeSuccess 'Validacao do backup SQLite'
+if (($sqliteCheck -join '').Trim() -ne 'ok') { throw 'PRAGMA quick_check falhou no backup SQLite.' }
 
 $maintenance = Join-Path $config.BackupRoot ('pre-restore-' + (Get-Date -Format yyyyMMddTHHmmss))
 New-Item -ItemType Directory -Path $maintenance | Out-Null
@@ -149,27 +187,70 @@ $statusBefore = Join-Path $maintenance 'status-before.sqlite'
 Get-ScheduledTask -TaskName 'AlwaysOn-Clipia-*','AlwaysOn-Traco-Stack','AlwaysOn-StatusPage' |
   Stop-ScheduledTask
 
-pg_dump --format=custom "--file=$clipiaBefore" $clipiaUrl
-pg_dump --format=custom "--file=$tracoBefore" $tracoUrl
-sqlite3 $statusPath ".backup '$statusBefore'"
+& pg_dump.exe --format=custom "--file=$clipiaBefore" $clipiaUrl
+Assert-NativeSuccess 'Dump de seguranca Clipia'
+Assert-NonEmptyFile $clipiaBefore 'Dump de seguranca Clipia'
+& pg_dump.exe --format=custom "--file=$tracoBefore" $tracoUrl
+Assert-NativeSuccess 'Dump de seguranca Traco'
+Assert-NonEmptyFile $tracoBefore 'Dump de seguranca Traco'
+& sqlite3.exe $statusPath ".backup '$statusBefore'"
+Assert-NativeSuccess 'Backup de seguranca status-page'
+Assert-NonEmptyFile $statusBefore 'Backup de seguranca status-page'
 
-pg_restore --exit-on-error --clean --if-exists --no-owner --no-privileges `
-  "--dbname=$clipiaUrl" (Join-Path $backup.FullName 'clipia.dump')
-pg_restore --exit-on-error --clean --if-exists --no-owner --no-privileges `
-  "--dbname=$tracoUrl" (Join-Path $backup.FullName 'traco.dump')
-$statusBackup = Join-Path $backup.FullName 'status-page.sqlite'
-sqlite3 $statusPath ".restore '$statusBackup'"
+& pg_restore.exe --exit-on-error --clean --if-exists --no-owner --no-privileges `
+  "--dbname=$clipiaUrl" $clipiaDump
+Assert-NativeSuccess 'Restauracao Clipia'
+& pg_restore.exe --exit-on-error --clean --if-exists --no-owner --no-privileges `
+  "--dbname=$tracoUrl" $tracoDump
+Assert-NativeSuccess 'Restauracao Traco'
+& sqlite3.exe $statusPath ".restore '$statusBackup'"
+Assert-NativeSuccess 'Restauracao status-page'
+$activeSqliteCheck = @(& sqlite3.exe $statusPath 'PRAGMA quick_check;')
+Assert-NativeSuccess 'Validacao do SQLite restaurado'
+if (($activeSqliteCheck -join '').Trim() -ne 'ok') { throw 'SQLite restaurado falhou no quick_check.' }
 
 Set-Location $config.ClipiaRoot
 & '.\.venv312\Scripts\python.exe' -m alembic upgrade head
+Assert-NativeSuccess 'Migracoes Clipia'
 Get-ScheduledTask -TaskName 'AlwaysOn-Data','AlwaysOn-Clipia-*','AlwaysOn-Traco-Stack','AlwaysOn-StatusPage' |
   Start-ScheduledTask
 & "$root\scripts\notebook\smoke-always-on.ps1" -SecretsPath $private
+Assert-NativeSuccess 'Smoke pos-restauracao'
 ```
 
-Se o backup existir apenas no Drive, copie uma versao exata para um diretorio
-novo com `rclone copy --immutable --config $config.RcloneConfigPath`; nunca use
-`sync`. Nao apague o backup nem `pre-restore-*` durante a recuperacao.
+Se o backup existir apenas no Drive, informe a versao exata no formato UTC e
+baixe-a para um diretorio novo. O `cryptcheck`, o marcador e os artefatos sao
+validados antes de usar `$download` como `$backup` no procedimento acima:
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$config = Import-PowerShellDataFile $private
+$version = '20260716T120000Z' # substitua pela versao escolhida
+if ($version -notmatch '^\d{8}T\d{6}Z$') { throw 'Versao de backup invalida.' }
+$remote = "$(([string]$config.Environment.RCLONE_CRYPT_REMOTE).TrimEnd('/'))/service-backups/daily/$version"
+$download = Join-Path $config.BackupRoot $version
+if (Test-Path -LiteralPath $download) { throw "Destino ja existe: $download" }
+
+& rclone.exe copy $remote $download --immutable --checksum --config $config.RcloneConfigPath
+if ($LASTEXITCODE -ne 0) { throw "Download do Drive falhou (exit=$LASTEXITCODE)." }
+& rclone.exe cryptcheck $download $remote --one-way --config $config.RcloneConfigPath
+if ($LASTEXITCODE -ne 0) { throw "cryptcheck falhou (exit=$LASTEXITCODE)." }
+
+$marker = Get-Content -LiteralPath (Join-Path $download '.offsite-verified.json') -Raw | ConvertFrom-Json
+if ($marker.version -ne $version -or $marker.remote_path -ne $remote) {
+  throw 'Marcador baixado nao corresponde a versao e ao destino remoto.'
+}
+foreach ($name in 'clipia.dump','traco.dump','status-page.sqlite') {
+  $item = Get-Item -LiteralPath (Join-Path $download $name) -ErrorAction Stop
+  if ($item.Length -le 0) { throw "Artefato vazio: $name" }
+}
+if (@(Get-ChildItem -LiteralPath (Join-Path $download 'sample-project') -File -Recurse).Count -eq 0) {
+  throw 'Projeto amostral baixado esta vazio.'
+}
+$backup = Get-Item -LiteralPath $download
+```
+
+Nunca use `sync`. Nao apague o backup nem `pre-restore-*` durante a recuperacao.
 
 ## Ethernet, Tailscale e Wake-on-LAN
 
