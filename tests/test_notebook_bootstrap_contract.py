@@ -226,6 +226,7 @@ def test_smoke_is_read_only_by_default_and_public_kindle_is_negative() -> None:
     source = read("smoke-always-on.ps1")
     assert "$config.ContainsKey('TaskPrefix')" in source
     assert "[string]$config['TaskPrefix']" in source
+    assert "foreach ($httpAttempt in 1..2)" in source
     assert "[switch]$AllowRenderTest" in source
     assert "if ($AllowRenderTest)" in source
     assert "$PSCmdlet.ShouldProcess" in source

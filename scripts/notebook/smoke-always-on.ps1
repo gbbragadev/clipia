@@ -31,20 +31,30 @@ function Test-Http {
         [int]$ExpectedStatus = 200,
         [string]$ExpectedBodyValue
     )
-    try {
-        $response = Invoke-WebRequest -UseBasicParsing -Uri $Url -TimeoutSec 15 -MaximumRedirection 0 -ErrorAction Stop
-        $passed = $response.StatusCode -eq $ExpectedStatus
-        if ($passed -and $ExpectedBodyValue) {
-            $payload = $response.Content | ConvertFrom-Json -ErrorAction Stop
-            $passed = $payload.status -eq $ExpectedBodyValue
+    $detail = 'request-failed'
+    foreach ($httpAttempt in 1..2) {
+        try {
+            $response = Invoke-WebRequest -UseBasicParsing -Uri $Url -TimeoutSec 15 `
+                -MaximumRedirection 0 -ErrorAction Stop
+            $passed = $response.StatusCode -eq $ExpectedStatus
+            if ($passed -and $ExpectedBodyValue) {
+                $payload = $response.Content | ConvertFrom-Json -ErrorAction Stop
+                $passed = $payload.status -eq $ExpectedBodyValue
+            }
+            $detail = $(if ($passed) { 'ok' } else { 'unexpected-response' })
+        } catch {
+            $status = 0
+            if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode }
+            $passed = $status -eq $ExpectedStatus
+            $detail = $(if ($passed) { 'ok' } else { 'request-failed' })
         }
-        Add-Result $Name $passed $(if ($passed) { 'ok' } else { 'unexpected-response' })
-    } catch {
-        $status = 0
-        if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode }
-        $passed = $status -eq $ExpectedStatus
-        Add-Result $Name $passed $(if ($passed) { 'ok' } else { 'request-failed' })
+        if ($passed) {
+            Add-Result $Name $true 'ok'
+            return
+        }
+        if ($httpAttempt -lt 2) { Start-Sleep -Seconds 1 }
     }
+    Add-Result $Name $false $detail
 }
 
 $requiredTasks = @('Data', 'Clipia-API', 'Clipia-Control', 'Clipia-RenderNotebook', 'Clipia-Frontend', 'Traco-Stack', 'StatusPage', 'Ops-Companion', 'Cloudflared')
