@@ -34,7 +34,7 @@ services:
       retries: 3
 
   restore-postgres:
-    image: postgres:17-alpine
+    image: pgvector/pgvector:pg17
     environment:
       POSTGRES_USER: ${RESTORE_POSTGRES_USER:-restore}
       POSTGRES_PASSWORD: ${RESTORE_POSTGRES_PASSWORD:-restore_dev}

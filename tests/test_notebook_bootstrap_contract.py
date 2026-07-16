@@ -198,7 +198,8 @@ def test_cloudflare_denies_kindle_before_status_catchall() -> None:
 
 def test_data_services_are_loopback_only() -> None:
     compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-    assert compose.count("postgres:17-alpine") == 2
+    assert compose.count("postgres:17-alpine") == 1
+    assert "pgvector/pgvector:pg17" in compose
     assert '"127.0.0.1:5435:5432"' in compose
     assert '"127.0.0.1:6382:6379"' in compose
     assert '"5435:5432"' not in compose.replace('"127.0.0.1:5435:5432"', "")
