@@ -56,6 +56,18 @@ class Settings(BaseSettings):
     # Redis
     REDIS_URL: str = "redis://localhost:6382/0"
 
+    # Celery routing: control-plane work stays on the notebook while render
+    # jobs use one immutable execution target selected before broker publish.
+    CONTROL_QUEUE: Literal["control"] = "control"
+    RENDER_DESKTOP_QUEUE: Literal["render.desktop"] = "render.desktop"
+    RENDER_NOTEBOOK_QUEUE: Literal["render.notebook"] = "render.notebook"
+    DESKTOP_HEARTBEAT_KEY: str = "clipia:workers:desktop"
+    DESKTOP_HEARTBEAT_TTL_SECONDS: int = 90
+    DESKTOP_HEARTBEAT_POLL_SECONDS: int = 30
+    DESKTOP_WAKE_TIMEOUT_SECONDS: int = 180
+    DESKTOP_WOL_MAC: str = ""
+    DESKTOP_WOL_BROADCAST: str = "255.255.255.255"
+
     # Paths
     STORAGE_DIR: Path = BASE_DIR / "storage"
     REFERENCE_VOICE: Path = BASE_DIR / "reference_voices" / "narrator_ptbr.wav"

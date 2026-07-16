@@ -557,6 +557,10 @@ class JobDispatch(Base):
         CheckConstraint("debited_credits >= 0", name="ck_job_dispatch_debited_credits"),
         CheckConstraint("refine_debited >= 0", name="ck_job_dispatch_refine_debited"),
         CheckConstraint("pending_credits_snapshot >= 0", name="ck_job_dispatch_pending_snapshot"),
+        CheckConstraint(
+            "execution_target IS NULL OR execution_target IN ('desktop', 'notebook')",
+            name="ck_job_dispatch_execution_target",
+        ),
         Index("ix_job_dispatch_state_attempt", "state", "last_attempt_at"),
     )
 
@@ -580,6 +584,8 @@ class JobDispatch(Base):
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     claimed_task_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True)
     worker_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    execution_target: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    route_decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class RefineBalanceOutbox(Base):

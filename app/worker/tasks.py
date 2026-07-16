@@ -26,6 +26,7 @@ from app.services.tts import synthesize_narration
 from app.templates import get_template
 from app.utils.files import bytes_to_gb, cleanup_job_dir, get_job_dir, get_output_dir, remove_path
 from app.worker.celery_app import celery_app
+from app.worker.execution_routing import ExecutionTarget, execution_queue
 
 logger = logging.getLogger(__name__)
 
@@ -824,6 +825,7 @@ def dispatch_pipeline(
     custom_script: bool = False,
     dispatch_id: str | None = None,
     task_id: str | None = None,
+    execution_target: ExecutionTarget = "notebook",
 ):
     from celery import chain
 
@@ -854,6 +856,7 @@ def dispatch_pipeline(
     if flags:
         _redis.hset(f"job:{job_id}", mapping=flags)
 
+    render_queue = execution_queue(execution_target, settings)
     first_task = task_generate_script.s(
         job_id,
         topic,
@@ -863,18 +866,18 @@ def dispatch_pipeline(
         trend_context,
         dispatch_id,
         task_id,
-    )
+    ).set(queue=render_queue)
     if task_id is not None:
-        first_task = first_task.set(task_id=task_id)
+        first_task = first_task.set(task_id=task_id, queue=render_queue)
     pipeline = chain(
         first_task,
-        task_generate_images.s(job_id, template_id),
-        task_generate_videos.s(job_id, template_id),
-        task_synthesize_audio.s(job_id, template_id),
-        task_transcribe_audio.s(job_id),
-        task_fetch_media.s(job_id, template_id),
-        task_compose_video.s(job_id, template_id),
-        task_finalize.s(job_id),
+        task_generate_images.s(job_id, template_id).set(queue=render_queue),
+        task_generate_videos.s(job_id, template_id).set(queue=render_queue),
+        task_synthesize_audio.s(job_id, template_id).set(queue=render_queue),
+        task_transcribe_audio.s(job_id).set(queue=render_queue),
+        task_fetch_media.s(job_id, template_id).set(queue=render_queue),
+        task_compose_video.s(job_id, template_id).set(queue=render_queue),
+        task_finalize.s(job_id).set(queue=render_queue),
     )
     pipeline.apply_async()
 
@@ -904,6 +907,7 @@ def _send_job_dispatch_message(dispatch, *, task_id: str) -> None:
             custom_script=bool(payload.get("custom_script")),
             dispatch_id=str(dispatch.id),
             task_id=task_id,
+            execution_target=dispatch.execution_target,
         )
         return
     if dispatch.kind == "rerender":
@@ -923,6 +927,7 @@ def _send_job_dispatch_message(dispatch, *, task_id: str) -> None:
         task_rerender_video.apply_async(
             args=(job_id, str(dispatch.operation_id), str(dispatch.id), task_id),
             task_id=task_id,
+            queue=execution_queue(dispatch.execution_target, settings),
         )
         return
     raise ValueError(f"unsupported dispatch kind: {dispatch.kind}")
@@ -1208,6 +1213,7 @@ async def _reconcile_undispatched_job_operations_async() -> dict[str, int]:
                 pending_dispatch.id,
                 send=_send_job_dispatch_message,
                 allow_republish=pending_dispatch.state == "published",
+                redis_client=_redis,
             )
             if outcome == "published":
                 if pending_dispatch.kind == "generation":

@@ -838,10 +838,16 @@ async def generate(
                 custom_script=bool(payload.get("custom_script")),
                 dispatch_id=str(dispatch_id),
                 task_id=task_id,
+                execution_target=_dispatch.execution_target,
             )
 
         try:
-            publish_outcome = await publish_dispatch(db, dispatch_id, send=_publish_generation)
+            publish_outcome = await publish_dispatch(
+                db,
+                dispatch_id,
+                send=_publish_generation,
+                redis_client=_redis,
+            )
         except Exception:  # noqa: BLE001 - durable pending outbox is reconciled with the same operation claim
             await db.rollback()
             publish_outcome = "pending"
@@ -2042,12 +2048,22 @@ async def render_video(
                 task_rerender_video.apply_async(
                     args=(job_id, str(operation_id), str(_dispatch.id), task_id),
                     task_id=task_id,
+                    queue=(
+                        settings.RENDER_DESKTOP_QUEUE
+                        if _dispatch.execution_target == "desktop"
+                        else settings.RENDER_NOTEBOOK_QUEUE
+                    ),
                 )
             else:  # compatibility for pre-outbox queued-task adapters during rolling tests
                 task_rerender_video.delay(job_id, str(operation_id))
 
         try:
-            publish_outcome = await publish_dispatch(db, dispatch_id, send=_publish_rerender)
+            publish_outcome = await publish_dispatch(
+                db,
+                dispatch_id,
+                send=_publish_rerender,
+                redis_client=_redis,
+            )
         except Exception:  # noqa: BLE001 - durable pending outbox will be replayed
             await db.rollback()
             publish_outcome = "pending"

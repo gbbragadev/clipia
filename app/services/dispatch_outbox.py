@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import time
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
@@ -9,7 +10,9 @@ from typing import Callable, Literal
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings as app_settings
 from app.db.models import Job, JobDispatch
+from app.worker.execution_routing import ensure_dispatch_execution_target, send_wake_on_lan
 
 DispatchKind = Literal["generation", "rerender"]
 
@@ -84,6 +87,10 @@ async def publish_dispatch(
     *,
     send: Callable[[JobDispatch], None] | Callable[..., None],
     allow_republish: bool = False,
+    redis_client=None,
+    wake_sender=None,
+    wait=None,
+    routing_settings=app_settings,
 ) -> str:
     """Publish a durable outbox row with one broker task id per attempt.
 
@@ -92,6 +99,33 @@ async def publish_dispatch(
     first consumer and rejects later task ids, while Celery retries of the winning
     task id remain resumable.
     """
+    if redis_client is None:
+
+        class UnavailableRedis:
+            def get(self, _key):
+                return None
+
+            def ttl(self, _key):
+                return -2
+
+        redis_client = UnavailableRedis()
+    if wake_sender is None:
+
+        def wake_sender():
+            return send_wake_on_lan(
+                routing_settings.DESKTOP_WOL_MAC,
+                routing_settings.DESKTOP_WOL_BROADCAST,
+            )
+
+    routed_dispatch = await ensure_dispatch_execution_target(
+        session,
+        dispatch_id,
+        redis_client=redis_client,
+        wake_sender=wake_sender,
+        wait=wait or time.sleep,
+        settings=routing_settings,
+    )
+
     now = datetime.now(timezone.utc)
     publisher_token = uuid.uuid4()
     broker_task_id = uuid.uuid4()
@@ -118,6 +152,7 @@ async def publish_dispatch(
             published_at=None,
             last_error=None,
         )
+        .execution_options(synchronize_session="fetch")
         .returning(JobDispatch)
     )
     dispatch = claim_result.scalar_one_or_none()
@@ -133,6 +168,11 @@ async def publish_dispatch(
         if current.state == "cancelled":
             return "cancelled"
         return "busy"
+
+    # Ensure the callback observes the already committed routing decision even
+    # on dialects where UPDATE .. RETURNING does not refresh every mapped field.
+    dispatch.execution_target = routed_dispatch.execution_target
+    dispatch.route_decided_at = routed_dispatch.route_decided_at
 
     try:
         send(dispatch, task_id=str(broker_task_id))
