@@ -33,6 +33,7 @@ def test_mutating_entrypoints_are_admin_whatif_and_secret_file_driven(name: str)
 
 def test_bootstrap_is_per_user_noninteractive_and_ac_only() -> None:
     source = read("bootstrap-notebook.ps1")
+    common = read("common.ps1")
     assert "memory=6GB" in source
     assert "processors=4" in source
     assert "wsl.exe --import" in source
@@ -53,16 +54,30 @@ def test_bootstrap_is_per_user_noninteractive_and_ac_only() -> None:
     assert not re.search(r"Set-ItemProperty[^\n]+AutoAdminLogon", source, re.IGNORECASE)
     assert "DefaultPassword" not in source
     assert "SERVICE_RUNTIME_DIR" in source
-    assert "(OI)(CI)(RX)" in source
-    assert "(OI)(CI)(M)" in source
-    assert "*S-1-5-32-544:(OI)(CI)(F)" in source
+    assert "'RX'" in source and "(OI)(CI)($ServiceRights)" in common
+    assert "'M'" in source and "(OI)(CI)($ServiceRights)" in common
+    assert "*S-1-5-32-544:(OI)(CI)(F)" in common
     assert "Add-DenyInteractiveLogonRights" in source
     assert "Add-BatchLogonRight" in source
     assert "finally" in source
-    assert "SeDenyInteractiveLogonRight" in read("common.ps1")
-    assert "SeDenyRemoteInteractiveLogonRight" in read("common.ps1")
-    assert "SeBatchLogonRight" in read("common.ps1")
-    assert "0x00000810" in read("common.ps1")
+    assert "SeDenyInteractiveLogonRight" in common
+    assert "SeDenyRemoteInteractiveLogonRight" in common
+    assert "SeBatchLogonRight" in common
+    assert "0x00000810" in common
+
+
+def test_recursive_acl_grants_are_inherited_from_the_tree_root() -> None:
+    common = read("common.ps1")
+    bootstrap = read("bootstrap-notebook.ps1")
+
+    assert "function Grant-DirectoryTreeAccess" in common
+    assert "function Set-PrivateDirectoryTreeAcl" in common
+    assert "Reset-DirectoryChildrenAcl" in common
+    assert "& icacls.exe $children /reset /T /C /L" in common
+    assert "Grant-DirectoryTreeAccess -Path $repository" in bootstrap
+    assert "Set-PrivateDirectoryTreeAcl -Path $path" in bootstrap
+    assert "Set-PrivateDirectoryTreeAcl -Path $wslInstallRoot" in bootstrap
+    assert not re.search(r"/grant:r[^\r\n]+\(OI\)\(CI\)[^\r\n]+/T\s+/C", bootstrap)
 
 
 def test_startup_tasks_run_without_login_and_restart() -> None:

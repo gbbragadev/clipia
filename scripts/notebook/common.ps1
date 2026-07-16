@@ -155,6 +155,39 @@ function Remove-DenyInteractiveLogonRights {
     [AlwaysOnLsaRights]::Remove($sid, @('SeDenyInteractiveLogonRight', 'SeDenyRemoteInteractiveLogonRight'))
 }
 
+function Reset-DirectoryChildrenAcl {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop | Select-Object -First 1)) {
+        return
+    }
+    $children = Join-Path $Path '*'
+    & icacls.exe $children /reset /T /C /L | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Falha ao restaurar a heranca da arvore de diretorios.' }
+}
+
+function Grant-DirectoryTreeAccess {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$ServicePrincipal,
+        [Parameter(Mandatory = $true)][ValidateSet('F', 'M', 'RX')][string]$ServiceRights
+    )
+    & icacls.exe $Path /grant:r "${ServicePrincipal}:(OI)(CI)($ServiceRights)" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Falha ao conceder acesso na raiz da arvore.' }
+    Reset-DirectoryChildrenAcl -Path $Path
+}
+
+function Set-PrivateDirectoryTreeAcl {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$ServicePrincipal,
+        [Parameter(Mandatory = $true)][ValidateSet('F', 'M', 'RX')][string]$ServiceRights
+    )
+    & icacls.exe $Path /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)(F)' `
+        '*S-1-5-32-544:(OI)(CI)(F)' "${ServicePrincipal}:(OI)(CI)($ServiceRights)" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Falha ao proteger a raiz da arvore.' }
+    Reset-DirectoryChildrenAcl -Path $Path
+}
+
 function Set-PrivateFileAcl {
     param(
         [Parameter(Mandatory = $true)][string]$Path,

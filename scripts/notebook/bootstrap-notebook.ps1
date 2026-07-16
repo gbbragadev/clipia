@@ -191,8 +191,7 @@ foreach ($repository in @($clipiaRoot, $tracoRoot, $statusRoot)) {
         throw 'Repositorio operacional ausente; copie e construa os projetos antes do bootstrap.'
     }
     if ($PSCmdlet.ShouldProcess($repository, 'Conceder somente leitura e execucao a conta de servico')) {
-        & icacls.exe $repository /grant:r "${servicePrincipal}:(OI)(CI)(RX)" /T /C | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'Falha ao conceder leitura dos repositorios.' }
+        Grant-DirectoryTreeAccess -Path $repository -ServicePrincipal $servicePrincipal -ServiceRights 'RX'
     }
 }
 
@@ -210,9 +209,7 @@ foreach ($path in $writablePaths) {
     }
     if ($PSCmdlet.ShouldProcess($path, 'Criar runtime e conceder Modify a conta de servico')) {
         New-Item -ItemType Directory -Path $path -Force | Out-Null
-        & icacls.exe $path /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)(F)' `
-            '*S-1-5-32-544:(OI)(CI)(F)' "${servicePrincipal}:(OI)(CI)(M)" /T /C | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'Falha ao preparar diretorio gravavel de runtime.' }
+        Set-PrivateDirectoryTreeAcl -Path $path -ServicePrincipal $servicePrincipal -ServiceRights 'M'
     }
 }
 
@@ -240,9 +237,7 @@ if ($PSCmdlet.ShouldProcess('Windows Subsystem for Linux', 'Garantir recursos se
 
 if ($PSCmdlet.ShouldProcess($wslInstallRoot, 'Preparar diretorio da distribuicao WSL')) {
     New-Item -ItemType Directory -Path $wslInstallRoot -Force | Out-Null
-    & icacls.exe $wslInstallRoot /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)(F)' `
-        '*S-1-5-32-544:(OI)(CI)(F)' "${servicePrincipal}:(OI)(CI)(F)" /T /C | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Falha ao proteger o diretorio WSL.' }
+    Set-PrivateDirectoryTreeAcl -Path $wslInstallRoot -ServicePrincipal $servicePrincipal -ServiceRights 'F'
 }
 
 $distroList = @()
