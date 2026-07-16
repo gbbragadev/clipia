@@ -71,6 +71,19 @@ if (Get-SmbShare -Name $ShareName -ErrorAction SilentlyContinue) {
     }
 }
 
+# This host is a media appliance over SMB, not a general file server. Preserve
+# Windows administrative shares, but remove any user-created publication other
+# than the dedicated encrypted media share.
+$allowedShares = @($ShareName, 'ADMIN$', 'C$', 'IPC$')
+$removedShares = 0
+foreach ($share in @(Get-SmbShare -ErrorAction Stop)) {
+    if ($share.Special -or $share.Name -in $allowedShares) { continue }
+    if ($PSCmdlet.ShouldProcess($share.Name, 'Remover compartilhamento fora da fronteira de midia')) {
+        Remove-SmbShare -Name $share.Name -Force -Confirm:$false
+        $removedShares++
+    }
+}
+
 # Desabilita regras 445 amplas existentes; a unica allow criada abaixo usa a CGNAT do Tailscale.
 foreach ($portFilter in @(Get-NetFirewallPortFilter -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -eq '445' })) {
     foreach ($rule in @(Get-NetFirewallRule -AssociatedNetFirewallPortFilter $portFilter -ErrorAction SilentlyContinue)) {
@@ -91,5 +104,5 @@ if (-not $firewall -and $PSCmdlet.ShouldProcess($FirewallRuleName, 'Permitir TCP
         -Protocol TCP -LocalPort 445 -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
 }
 Write-StructuredLog -Path $logPath -Event 'storage-share' -Outcome 'complete' -Data @{
-    share = $ShareName; what_if = [bool]$WhatIfPreference
+    share = $ShareName; removed_shares = $removedShares; what_if = [bool]$WhatIfPreference
 }

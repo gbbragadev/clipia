@@ -206,6 +206,13 @@ def test_data_services_are_loopback_only() -> None:
     assert '"6382:6379"' not in compose.replace('"127.0.0.1:6382:6379"', "")
 
 
+def test_storage_share_removes_other_non_special_shares() -> None:
+    source = read("configure-storage-share.ps1")
+    assert "$allowedShares = @($ShareName, 'ADMIN$', 'C$', 'IPC$')" in source
+    assert "Get-SmbShare" in source
+    assert "Remove-SmbShare -Name $share.Name -Force" in source
+
+
 def test_data_task_keeps_wsl_alive_while_docker_is_healthy() -> None:
     source = read("run-data-services.ps1")
 

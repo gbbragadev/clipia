@@ -9,7 +9,11 @@ param(
     [int]$Concurrency = 1,
 
     [ValidateSet('Normal', 'BelowNormal')]
-    [string]$PriorityClass = 'Normal'
+    [string]$PriorityClass = 'Normal',
+
+    [string]$PythonPath = '',
+
+    [string]$RuntimePath = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -34,20 +38,26 @@ $keys = @(
     'RENDER_BACKEND_URL'
 )
 foreach ($key in $keys) {
-    $value = [Environment]::GetEnvironmentVariable($key, 'User')
-    if ($value) {
-        Set-Item -Path "env:$key" -Value $value
+    $currentValue = [Environment]::GetEnvironmentVariable($key, 'Process')
+    $userValue = [Environment]::GetEnvironmentVariable($key, 'User')
+    if (-not $currentValue -and $userValue) {
+        Set-Item -Path "env:$key" -Value $userValue
     }
 }
 
 $env:WORKER_EXECUTION_TARGET = $ExecutionTarget
 $root = Split-Path -Parent $PSScriptRoot
-$storage = if ($env:SERVICE_RUNTIME_DIR) {
+$storage = if ($RuntimePath) {
+    [IO.Path]::GetFullPath($RuntimePath)
+} elseif ($env:SERVICE_RUNTIME_DIR) {
     Join-Path $env:SERVICE_RUNTIME_DIR 'clipia'
 } else {
     Join-Path $root 'storage'
 }
-$python = Join-Path $root '.venv312\Scripts\python.exe'
+$python = if ($PythonPath) { [IO.Path]::GetFullPath($PythonPath) } else { Join-Path $root '.venv312\Scripts\python.exe' }
+if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
+    throw "Python do worker nao encontrado: $python"
+}
 $queueLogName = $Queue.Replace('.', '-')
 $workerLog = Join-Path $storage "worker-$queueLogName.log"
 $workerErrorLog = Join-Path $storage "worker-$queueLogName.err.log"
