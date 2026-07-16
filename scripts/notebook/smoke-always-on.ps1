@@ -52,7 +52,9 @@ function Test-Http {
             Add-Result $Name $true 'ok'
             return
         }
-        if ($httpAttempt -lt 2) { Start-Sleep -Seconds 1 }
+        # /health/deep caches its payload for 10 seconds; a retry inside that
+        # window would only read the same transient Celery sample again.
+        if ($httpAttempt -lt 2) { Start-Sleep -Seconds 11 }
     }
     Add-Result $Name $false $detail
 }
