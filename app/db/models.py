@@ -559,6 +559,14 @@ class JobArchive(Base):
             "state IN ('pending', 'uploaded', 'verified', 'purged', 'failed')",
             name="ck_job_archive_state",
         ),
+        CheckConstraint(
+            "(lease_token IS NULL AND lease_until IS NULL) OR (lease_token IS NOT NULL AND lease_until IS NOT NULL)",
+            name="ck_job_archive_lease_pair",
+        ),
+        CheckConstraint(
+            "purge_pending_path IS NULL OR lease_token IS NOT NULL",
+            name="ck_job_archive_purge_intent_lease",
+        ),
         Index("ix_job_archive_state_updated", "state", "updated_at"),
     )
 
@@ -583,6 +591,9 @@ class JobArchive(Base):
     uploaded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     purged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_token: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True)
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    purge_pending_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     job: Mapped["Job"] = relationship(back_populates="archive")

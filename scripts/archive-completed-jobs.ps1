@@ -1,47 +1,65 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    [string]$SourceRoot = (Join-Path (Split-Path -Parent $PSScriptRoot) "storage\archive-ready"),
+    [string]$PythonPath,
     [Int64]$FreeSpaceReserve = 150GB,
+    [int]$Limit = 100,
     [switch]$DryRun
 )
 
 $ErrorActionPreference = "Stop"
-$cryptRemote = $env:RCLONE_CRYPT_REMOTE
-if ([string]::IsNullOrWhiteSpace($cryptRemote) -or -not $cryptRemote.Contains(":")) {
-    throw "RCLONE_CRYPT_REMOTE must name a configured rclone crypt remote (for example, archive-crypt:)"
+$root = Split-Path -Parent $PSScriptRoot
+$storageRoot = Join-Path $root "storage"
+$isDryRun = $DryRun -or $WhatIfPreference
+
+if ($isDryRun) {
+    [ordered]@{
+        status = "what-if"
+        module = "scripts.archive_completed_jobs"
+        storage_root = $storageRoot
+        reserve_bytes = $FreeSpaceReserve
+    } | ConvertTo-Json -Compress
+    exit 0
 }
-if (-not (Test-Path -LiteralPath $SourceRoot -PathType Container)) {
-    throw "Archive source does not exist: $SourceRoot"
+if ([string]::IsNullOrWhiteSpace($env:RCLONE_CRYPT_REMOTE) -or -not $env:RCLONE_CRYPT_REMOTE.Contains(":")) {
+    throw "RCLONE_CRYPT_REMOTE must name a configured rclone crypt remote"
+}
+if (-not (Test-Path -LiteralPath $storageRoot -PathType Container)) {
+    throw "Clipia storage root does not exist: $storageRoot"
 }
 
-$sourcePath = [System.IO.DirectoryInfo](Resolve-Path -LiteralPath $SourceRoot).Path
-if ($null -eq $sourcePath.Root -or [string]::IsNullOrWhiteSpace($sourcePath.Root.Name)) {
-    throw "Archive source must be on a local volume so the reserve can be enforced"
-}
-$driveName = $sourcePath.Root.Name.TrimEnd("\").TrimEnd(":")
+$storagePath = [System.IO.DirectoryInfo](Resolve-Path -LiteralPath $storageRoot).Path
+$driveName = $storagePath.Root.Name.TrimEnd("\").TrimEnd(":")
 $drive = Get-PSDrive -Name $driveName -PSProvider FileSystem
 if ($drive.Free -lt $FreeSpaceReserve) {
     throw "Free-space reserve breached: $($drive.Free) bytes available; $FreeSpaceReserve required"
 }
-
-$version = Get-Date -Format "yyyy/MM/dd/HHmmss"
-$destination = "$($cryptRemote.TrimEnd('/'))/archives/$version"
-$arguments = @("copy", $sourcePath.FullName, $destination, "--checksum", "--immutable")
-if ($DryRun -or $WhatIfPreference) {
-    $arguments += "--dry-run"
+if ([string]::IsNullOrWhiteSpace($PythonPath)) {
+    $venvPython = Join-Path $root ".venv\Scripts\python.exe"
+    $PythonPath = if (Test-Path -LiteralPath $venvPython) { $venvPython } else { "python" }
 }
 
-if ($PSCmdlet.ShouldProcess($destination, "rclone copy verified job archives")) {
-    & rclone @arguments
-    if ($LASTEXITCODE -ne 0) {
-        throw "rclone copy failed with exit code $LASTEXITCODE; all local artifacts were preserved"
+$applicationCommit = (& git -C $root rev-parse HEAD).Trim()
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($applicationCommit)) {
+    throw "Unable to resolve the Clipia application commit"
+}
+$arguments = @(
+    "-m",
+    "scripts.archive_completed_jobs",
+    "--application-commit",
+    $applicationCommit,
+    "--limit",
+    $Limit
+)
+
+if ($PSCmdlet.ShouldProcess($storageRoot, "archive completed jobs and purge retention-eligible verified artifacts")) {
+    Push-Location $root
+    try {
+        & $PythonPath @arguments
+        if ($LASTEXITCODE -ne 0) {
+            throw "Completed-job archive lifecycle failed with exit code $LASTEXITCODE"
+        }
+    }
+    finally {
+        Pop-Location
     }
 }
-
-[ordered]@{
-    status = if ($DryRun -or $WhatIfPreference) { "dry-run" } else { "copied" }
-    source = $sourcePath.FullName
-    destination = $destination
-    reserve_bytes = $FreeSpaceReserve
-    completed_at = (Get-Date).ToUniversalTime().ToString("o")
-} | ConvertTo-Json -Compress

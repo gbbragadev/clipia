@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import subprocess
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from pathlib import PurePosixPath, PureWindowsPath
-from typing import Literal, Protocol
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from typing import Literal, Protocol, cast
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import JobArchive
@@ -18,10 +23,17 @@ RetentionClass = Literal["final", "intermediate"]
 
 FINAL_RETENTION = timedelta(days=90)
 INTERMEDIATE_RETENTION = timedelta(days=30)
+ARCHIVE_LEASE = timedelta(hours=1)
+PURGE_LEASE = timedelta(minutes=15)
+TERMINAL_ARCHIVE_STATES = frozenset({"verified", "purged"})
 
 
 class InvalidArchivePath(ValueError):
     """Raised before side effects when a manifest path is unsafe."""
+
+
+class ArchiveLeaseLost(RuntimeError):
+    """Raised when another process owns the durable archive or purge lease."""
 
 
 @dataclass(frozen=True)
@@ -47,11 +59,16 @@ class ArtifactManifest:
 
     @classmethod
     def from_dict(cls, payload: dict[str, object]) -> ArtifactManifest:
+        retention_class = _parse_retention_class(payload.get("retention_class"))
+        relative_path = _validate_relative_path(str(payload["relative_path"]))
+        size = payload.get("size")
+        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+            raise ValueError("archive artifact size must be a non-negative integer")
         return cls(
-            relative_path=str(payload["relative_path"]),
-            retention_class=str(payload["retention_class"]),  # type: ignore[arg-type]
-            size=int(payload["size"]),  # type: ignore[arg-type]
-            sha256=str(payload["sha256"]),
+            relative_path=relative_path,
+            retention_class=retention_class,
+            size=size,
+            sha256=_validate_sha256(str(payload["sha256"])),
         )
 
 
@@ -73,14 +90,19 @@ class ArchiveManifest:
     @classmethod
     def from_dict(cls, payload: dict[str, object]) -> ArchiveManifest:
         artifacts = payload.get("artifacts")
-        if not isinstance(artifacts, list):
-            raise ValueError("archive manifest artifacts must be a list")
+        if not isinstance(artifacts, list) or not artifacts:
+            raise ValueError("archive manifest artifacts must be a non-empty list")
+        if not all(isinstance(item, dict) for item in artifacts):
+            raise ValueError("every archive manifest artifact must be an object")
+        application_commit = payload.get("application_commit")
+        if not isinstance(application_commit, str) or not application_commit.strip():
+            raise ValueError("archive manifest application commit is required")
         archived_at = datetime.fromisoformat(str(payload["archived_at"]).replace("Z", "+00:00"))
         return cls(
             job_id=uuid.UUID(str(payload["job_id"])),
-            archived_at=archived_at,
-            application_commit=str(payload["application_commit"]),
-            artifacts=tuple(ArtifactManifest.from_dict(item) for item in artifacts if isinstance(item, dict)),
+            archived_at=_as_utc(archived_at),
+            application_commit=application_commit,
+            artifacts=tuple(ArtifactManifest.from_dict(cast(dict[str, object], item)) for item in artifacts),
         )
 
 
@@ -95,12 +117,23 @@ class ArchiveRecord:
     verified_at: datetime | None
     purged_at: datetime | None
     purged_paths: tuple[str, ...]
+    lease_token: uuid.UUID | None
+    lease_until: datetime | None
+    purge_pending_path: str | None
     last_error: str | None
     updated_at: datetime
 
 
 @dataclass(frozen=True)
+class ArchiveClaim:
+    acquired: bool
+    record: ArchiveRecord
+
+
+@dataclass(frozen=True)
 class RemoteObject:
+    """Compatibility value for non-rclone test uploaders."""
+
     size: int
     sha256: str
 
@@ -118,46 +151,224 @@ class ArchiveUploader(Protocol):
 
     def write(self, remote_path: str, payload: bytes) -> None: ...
 
-    def stat(self, remote_path: str) -> RemoteObject | None: ...
+    def verify_file(
+        self,
+        relative_path: str,
+        remote_path: str,
+        *,
+        expected_size: int,
+        expected_sha256: str,
+    ) -> None: ...
+
+    def verify_payload(self, remote_path: str, payload: bytes) -> None: ...
 
 
 class ArchiveRepository(Protocol):
     async def get(self, job_id: uuid.UUID) -> ArchiveRecord | None: ...
 
-    async def save_pending(self, job_id: uuid.UUID, attempted_at: datetime) -> ArchiveRecord: ...
-
-    async def save_uploaded(
+    async def claim_archive(
         self,
         job_id: uuid.UUID,
+        token: uuid.UUID,
+        claimed_at: datetime,
+        lease_until: datetime,
+    ) -> ArchiveClaim: ...
+
+    async def save_prepared(
+        self,
+        job_id: uuid.UUID,
+        token: uuid.UUID,
         remote_manifest_path: str,
         manifest: ArchiveManifest,
-        uploaded_at: datetime,
+        prepared_at: datetime,
     ) -> ArchiveRecord: ...
 
-    async def save_verified(self, job_id: uuid.UUID, verified_at: datetime) -> ArchiveRecord: ...
+    async def save_uploaded(self, job_id: uuid.UUID, token: uuid.UUID, uploaded_at: datetime) -> ArchiveRecord: ...
+
+    async def save_verified(self, job_id: uuid.UUID, token: uuid.UUID, verified_at: datetime) -> ArchiveRecord: ...
 
     async def save_failed(
         self,
         job_id: uuid.UUID,
+        token: uuid.UUID,
         error: str,
         failed_at: datetime,
-        *,
-        remote_manifest_path: str | None = None,
-        manifest: ArchiveManifest | None = None,
     ) -> ArchiveRecord: ...
 
-    async def save_purged_paths(
+    async def claim_purge_path(
         self,
         job_id: uuid.UUID,
-        purged_paths: tuple[str, ...],
+        relative_path: str,
+        token: uuid.UUID,
+        claimed_at: datetime,
+        lease_until: datetime,
+    ) -> ArchiveClaim: ...
+
+    async def complete_purge_path(
+        self,
+        job_id: uuid.UUID,
+        relative_path: str,
+        token: uuid.UUID,
         *,
         fully_purged: bool,
         purged_at: datetime,
     ) -> ArchiveRecord: ...
 
 
+class RootedArchiveFileSystem:
+    """Filesystem boundary that resolves every artifact inside one immutable root."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root.resolve(strict=True)
+        if not self.root.is_dir():
+            raise ValueError(f"archive root is not a directory: {self.root}")
+
+    def size(self, relative_path: str) -> int:
+        path = self.resolve(relative_path)
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        return path.stat().st_size
+
+    def exists(self, relative_path: str) -> bool:
+        return self.resolve(relative_path).is_file()
+
+    def delete(self, relative_path: str) -> None:
+        path = self.resolve(relative_path)
+        if path.exists() and not path.is_file():
+            raise IsADirectoryError(path)
+        path.unlink(missing_ok=True)
+
+    def sha256(self, relative_path: str) -> str:
+        digest = hashlib.sha256()
+        with self.resolve(relative_path).open("rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(block)
+        return digest.hexdigest()
+
+    def write_bytes(self, relative_path: str, payload: bytes) -> None:
+        destination = self.resolve(relative_path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=destination.parent, delete=False) as temporary:
+            temporary.write(payload)
+            temporary_path = Path(temporary.name)
+        os.replace(temporary_path, destination)
+
+    def iter_files(self, relative_directory: str) -> tuple[str, ...]:
+        directory = self.resolve(relative_directory)
+        if not directory.exists():
+            return ()
+        if not directory.is_dir():
+            raise NotADirectoryError(directory)
+        files: list[str] = []
+        for path in directory.rglob("*"):
+            if path.is_file():
+                resolved = path.resolve(strict=True)
+                if not resolved.is_relative_to(self.root):
+                    raise InvalidArchivePath(f"artifact escaped archive root: {path}")
+                files.append(resolved.relative_to(self.root).as_posix())
+        return tuple(sorted(files))
+
+    def resolve(self, relative_path: str) -> Path:
+        safe_path = _validate_relative_path(relative_path)
+        candidate = (self.root / Path(*PurePosixPath(safe_path).parts)).resolve(strict=False)
+        if not candidate.is_relative_to(self.root):
+            raise InvalidArchivePath(f"artifact escaped archive root: {relative_path!r}")
+        return candidate
+
+
+class RcloneCryptUploader:
+    """Concrete rclone-crypt adapter with cryptcheck plus downloaded-byte verification."""
+
+    def __init__(
+        self,
+        filesystem: RootedArchiveFileSystem,
+        crypt_remote: str,
+        *,
+        executable: str = "rclone",
+        runner: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
+    ) -> None:
+        if not crypt_remote or ":" not in crypt_remote:
+            raise ValueError("RCLONE_CRYPT_REMOTE must name a configured crypt remote")
+        self._filesystem = filesystem
+        self._crypt_remote = crypt_remote.rstrip("/")
+        self._executable = executable
+        self._runner = runner
+
+    def copy(self, relative_path: str, remote_path: str) -> None:
+        local_path = self._filesystem.resolve(relative_path)
+        self._execute("copyto", str(local_path), self._remote(remote_path))
+
+    def write(self, remote_path: str, payload: bytes) -> None:
+        with NamedTemporaryFile(delete=False, suffix=".json") as temporary:
+            temporary.write(payload)
+            temporary_path = Path(temporary.name)
+        try:
+            self._execute("copyto", str(temporary_path), self._remote(remote_path))
+        finally:
+            temporary_path.unlink(missing_ok=True)
+
+    def verify_file(
+        self,
+        relative_path: str,
+        remote_path: str,
+        *,
+        expected_size: int,
+        expected_sha256: str,
+    ) -> None:
+        local_path = self._filesystem.resolve(relative_path)
+        self._verify_path(local_path, remote_path, expected_size, expected_sha256)
+
+    def verify_payload(self, remote_path: str, payload: bytes) -> None:
+        with TemporaryDirectory(prefix="clipia-manifest-verify-") as temporary_directory:
+            temporary_path = Path(temporary_directory) / PurePosixPath(remote_path).name
+            temporary_path.write_bytes(payload)
+            self._verify_path(
+                temporary_path,
+                remote_path,
+                len(payload),
+                hashlib.sha256(payload).hexdigest(),
+            )
+
+    def _verify_path(self, local_path: Path, remote_path: str, expected_size: int, expected_hash: str) -> None:
+        remote = self._remote(remote_path)
+        remote_parent, remote_name = remote.rsplit("/", 1)
+        if local_path.name != remote_name:
+            raise ValueError("cryptcheck source and destination filenames must match")
+        self._execute(
+            "cryptcheck",
+            str(local_path.parent),
+            remote_parent,
+            "--one-way",
+            "--include",
+            f"/{remote_name}",
+        )
+        with TemporaryDirectory(prefix="clipia-rclone-verify-") as temporary_directory:
+            downloaded = Path(temporary_directory) / "downloaded.bin"
+            self._execute("copyto", remote, str(downloaded))
+            actual_size = downloaded.stat().st_size
+            actual_hash = _sha256_path(downloaded)
+        if actual_size != expected_size:
+            raise RuntimeError(f"download verification size mismatch for {remote_path}")
+        if actual_hash != _validate_sha256(expected_hash):
+            raise RuntimeError(f"download verification SHA-256 mismatch for {remote_path}")
+
+    def _remote(self, remote_path: str) -> str:
+        return f"{self._crypt_remote}/{_validate_relative_path(remote_path)}"
+
+    def _execute(self, *arguments: str) -> None:
+        completed = self._runner(
+            [self._executable, *arguments],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if completed.returncode != 0:
+            stderr = completed.stderr.decode("utf-8", errors="replace")[-500:] if completed.stderr else ""
+            raise RuntimeError(f"rclone {arguments[0]} failed ({completed.returncode}): {stderr}")
+
+
 class ArchiveService:
-    """Archives and purges job artifacts without coupling tests to external systems."""
+    """Idempotent archive and crash-resumable purge lifecycle."""
 
     def __init__(
         self,
@@ -168,13 +379,15 @@ class ArchiveService:
         clock: Callable[[], datetime],
         hash_file: Callable[[str], str],
         remote_root: str,
+        token_factory: Callable[[], uuid.UUID] = uuid.uuid4,
     ) -> None:
         self._repository = repository
         self._filesystem = filesystem
         self._uploader = uploader
         self._clock = clock
         self._hash_file = hash_file
-        self._remote_root = remote_root.strip("/")
+        self._remote_root = _validate_relative_path(remote_root.strip("/"))
+        self._token_factory = token_factory
 
     async def archive(
         self,
@@ -186,53 +399,73 @@ class ArchiveService:
         safe_artifacts = tuple(_validate_artifact(artifact) for artifact in artifacts)
         if not safe_artifacts:
             raise ValueError("at least one archive artifact is required")
-        archived_at = _as_utc(self._clock())
-        await self._repository.save_pending(job_id, archived_at)
+        if not application_commit.strip():
+            raise ValueError("application commit is required")
 
-        manifest: ArchiveManifest | None = None
-        remote_manifest_path: str | None = None
+        claimed_at = _as_utc(self._clock())
+        token = self._token_factory()
+        claim = await self._repository.claim_archive(
+            job_id,
+            token,
+            claimed_at,
+            claimed_at + ARCHIVE_LEASE,
+        )
+        if not claim.acquired:
+            return claim.record
+
         try:
-            manifest = ArchiveManifest(
-                job_id=job_id,
-                archived_at=archived_at,
-                application_commit=application_commit,
-                artifacts=tuple(
-                    ArtifactManifest(
-                        relative_path=artifact.relative_path,
-                        retention_class=artifact.retention_class,
-                        size=self._filesystem.size(artifact.relative_path),
-                        sha256=_validate_sha256(self._hash_file(artifact.relative_path)),
-                    )
-                    for artifact in safe_artifacts
-                ),
-            )
-            version_root = self._version_root(manifest)
+            if claim.record.manifest is None:
+                manifest = self._build_manifest(job_id, safe_artifacts, application_commit, claimed_at)
+                remote_manifest_path = f"{self._version_root(manifest)}/manifest.json"
+                prepared = await self._repository.save_prepared(
+                    job_id,
+                    token,
+                    remote_manifest_path,
+                    manifest,
+                    _as_utc(self._clock()),
+                )
+                manifest = cast(ArchiveManifest, prepared.manifest)
+            else:
+                manifest = claim.record.manifest
+                remote_manifest_path = self._validate_resume(
+                    claim.record,
+                    safe_artifacts,
+                    application_commit,
+                )
+
+            version_root = remote_manifest_path.removesuffix("/manifest.json")
             for artifact in manifest.artifacts:
                 self._uploader.copy(
                     artifact.relative_path,
                     f"{version_root}/artifacts/{artifact.relative_path}",
                 )
 
-            remote_manifest_path = f"{version_root}/manifest.json"
             manifest_payload = _serialize_manifest(manifest)
             self._uploader.write(remote_manifest_path, manifest_payload)
-            await self._repository.save_uploaded(
-                job_id,
-                remote_manifest_path,
-                manifest,
-                archived_at,
-            )
+            await self._repository.save_uploaded(job_id, token, _as_utc(self._clock()))
 
-            self._verify_remote_manifest(version_root, manifest, remote_manifest_path, manifest_payload)
-            return await self._repository.save_verified(job_id, _as_utc(self._clock()))
+            for artifact in manifest.artifacts:
+                self._uploader.verify_file(
+                    artifact.relative_path,
+                    f"{version_root}/artifacts/{artifact.relative_path}",
+                    expected_size=artifact.size,
+                    expected_sha256=artifact.sha256,
+                )
+            self._uploader.verify_payload(remote_manifest_path, manifest_payload)
+            return await self._repository.save_verified(job_id, token, _as_utc(self._clock()))
         except Exception as exc:
-            return await self._repository.save_failed(
-                job_id,
-                str(exc),
-                _as_utc(self._clock()),
-                remote_manifest_path=remote_manifest_path,
-                manifest=manifest,
-            )
+            try:
+                return await self._repository.save_failed(
+                    job_id,
+                    token,
+                    str(exc),
+                    _as_utc(self._clock()),
+                )
+            except ArchiveLeaseLost:
+                latest = await self._repository.get(job_id)
+                if latest is None:
+                    raise
+                return latest
 
     async def purge_eligible(self, job_id: uuid.UUID) -> tuple[str, ...]:
         record = await self._repository.get(job_id)
@@ -242,68 +475,95 @@ class ArchiveService:
         now = _as_utc(self._clock())
         age = now - _as_utc(record.verified_at)
         already_purged = set(record.purged_paths)
-        retention_eligible = tuple(
+        retention_eligible = [
             artifact.relative_path
             for artifact in record.manifest.artifacts
             if artifact.relative_path not in already_purged and age >= _retention_for(artifact.retention_class)
-        )
-        if not retention_eligible:
-            return ()
+        ]
+        if record.purge_pending_path in retention_eligible:
+            retention_eligible.remove(cast(str, record.purge_pending_path))
+            retention_eligible.insert(0, cast(str, record.purge_pending_path))
 
-        deleted = tuple(path for path in retention_eligible if self._filesystem.exists(path))
-        for relative_path in deleted:
-            self._filesystem.delete(relative_path)
-
+        deleted: list[str] = []
         all_paths = tuple(artifact.relative_path for artifact in record.manifest.artifacts)
-        updated_purged = tuple(path for path in all_paths if path in already_purged or path in retention_eligible)
-        await self._repository.save_purged_paths(
-            job_id,
-            updated_purged,
-            fully_purged=len(updated_purged) == len(all_paths),
-            purged_at=now,
+        for relative_path in retention_eligible:
+            claimed_at = _as_utc(self._clock())
+            token = self._token_factory()
+            claim = await self._repository.claim_purge_path(
+                job_id,
+                relative_path,
+                token,
+                claimed_at,
+                claimed_at + PURGE_LEASE,
+            )
+            if not claim.acquired:
+                break
+            if self._filesystem.exists(relative_path):
+                self._filesystem.delete(relative_path)
+                deleted.append(relative_path)
+            completed_paths = set(claim.record.purged_paths)
+            completed_paths.add(relative_path)
+            await self._repository.complete_purge_path(
+                job_id,
+                relative_path,
+                token,
+                fully_purged=all(path in completed_paths for path in all_paths),
+                purged_at=_as_utc(self._clock()),
+            )
+        return tuple(deleted)
+
+    def _build_manifest(
+        self,
+        job_id: uuid.UUID,
+        artifacts: tuple[ArchiveArtifact, ...],
+        application_commit: str,
+        archived_at: datetime,
+    ) -> ArchiveManifest:
+        return ArchiveManifest(
+            job_id=job_id,
+            archived_at=archived_at,
+            application_commit=application_commit,
+            artifacts=tuple(
+                ArtifactManifest(
+                    relative_path=artifact.relative_path,
+                    retention_class=artifact.retention_class,
+                    size=self._filesystem.size(artifact.relative_path),
+                    sha256=_validate_sha256(self._hash_file(artifact.relative_path)),
+                )
+                for artifact in artifacts
+            ),
         )
-        return deleted
+
+    def _validate_resume(
+        self,
+        record: ArchiveRecord,
+        artifacts: tuple[ArchiveArtifact, ...],
+        application_commit: str,
+    ) -> str:
+        manifest = cast(ArchiveManifest, record.manifest)
+        if manifest.job_id != record.job_id or manifest.application_commit != application_commit:
+            raise ValueError("persisted archive manifest does not match this job/application commit")
+        supplied = tuple((artifact.relative_path, artifact.retention_class) for artifact in artifacts)
+        persisted = tuple((artifact.relative_path, artifact.retention_class) for artifact in manifest.artifacts)
+        if supplied != persisted:
+            raise ValueError("persisted archive manifest artifact set changed during retry")
+        for artifact in manifest.artifacts:
+            if self._filesystem.size(artifact.relative_path) != artifact.size:
+                raise ValueError(f"local artifact size changed during archive retry: {artifact.relative_path}")
+            if _validate_sha256(self._hash_file(artifact.relative_path)) != artifact.sha256:
+                raise ValueError(f"local artifact hash changed during archive retry: {artifact.relative_path}")
+        expected_path = f"{self._version_root(manifest)}/manifest.json"
+        if record.remote_manifest_path != expected_path:
+            raise ValueError("persisted archive manifest path/version is inconsistent")
+        return expected_path
 
     def _version_root(self, manifest: ArchiveManifest) -> str:
         timestamp = manifest.archived_at.strftime("%Y%m%dT%H%M%SZ")
         return f"{self._remote_root}/{manifest.job_id}/{timestamp}"
 
-    def _verify_remote_manifest(
-        self,
-        version_root: str,
-        manifest: ArchiveManifest,
-        remote_manifest_path: str,
-        manifest_payload: bytes,
-    ) -> None:
-        import hashlib
-
-        expected = [
-            (
-                f"{version_root}/artifacts/{artifact.relative_path}",
-                artifact.size,
-                artifact.sha256,
-            )
-            for artifact in manifest.artifacts
-        ]
-        expected.append(
-            (
-                remote_manifest_path,
-                len(manifest_payload),
-                hashlib.sha256(manifest_payload).hexdigest(),
-            )
-        )
-        for remote_path, expected_size, expected_hash in expected:
-            remote = self._uploader.stat(remote_path)
-            if remote is None:
-                raise RuntimeError(f"missing remote object: {remote_path}")
-            if remote.size != expected_size:
-                raise RuntimeError(f"size mismatch for remote object: {remote_path}")
-            if remote.sha256.lower() != expected_hash.lower():
-                raise RuntimeError(f"SHA-256 mismatch for remote object: {remote_path}")
-
 
 class SqlAlchemyJobArchiveRepository:
-    """Async SQLAlchemy adapter that durably commits every external-side-effect transition."""
+    """SQLAlchemy adapter with row locking, leases, and terminal-state guards."""
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
@@ -312,36 +572,77 @@ class SqlAlchemyJobArchiveRepository:
         row = await self._find(job_id)
         return _record_from_row(row) if row is not None else None
 
-    async def save_pending(self, job_id: uuid.UUID, attempted_at: datetime) -> ArchiveRecord:
-        row = await self._find(job_id)
-        if row is None:
-            row = JobArchive(job_id=job_id)
-            self._session.add(row)
-        row.state = "pending"
-        row.attempt_count = (row.attempt_count or 0) + 1
-        row.last_error = None
-        row.updated_at = attempted_at
-        return await self._commit(row)
-
-    async def save_uploaded(
+    async def claim_archive(
         self,
         job_id: uuid.UUID,
+        token: uuid.UUID,
+        claimed_at: datetime,
+        lease_until: datetime,
+    ) -> ArchiveClaim:
+        for _attempt in range(2):
+            row = await self._find(job_id, for_update=True)
+            if row is None:
+                row = JobArchive(
+                    job_id=job_id,
+                    state="pending",
+                    attempt_count=1,
+                    lease_token=token,
+                    lease_until=lease_until,
+                    updated_at=claimed_at,
+                )
+                self._session.add(row)
+                try:
+                    return ArchiveClaim(True, await self._commit(row))
+                except IntegrityError:
+                    await self._session.rollback()
+                    continue
+            record = _record_from_row(row)
+            if record.state in TERMINAL_ARCHIVE_STATES or _lease_active(record, claimed_at):
+                return ArchiveClaim(False, record)
+            row.state = "pending"
+            row.attempt_count += 1
+            row.lease_token = token
+            row.lease_until = lease_until
+            row.purge_pending_path = None
+            row.last_error = None
+            row.updated_at = claimed_at
+            return ArchiveClaim(True, await self._commit(row))
+        row = await self._require(job_id)
+        return ArchiveClaim(False, _record_from_row(row))
+
+    async def save_prepared(
+        self,
+        job_id: uuid.UUID,
+        token: uuid.UUID,
         remote_manifest_path: str,
         manifest: ArchiveManifest,
-        uploaded_at: datetime,
+        prepared_at: datetime,
     ) -> ArchiveRecord:
-        row = await self._require(job_id)
+        row = await self._owned(job_id, token)
+        if row.manifest is not None or row.remote_manifest_path is not None:
+            if row.manifest != manifest.as_dict() or row.remote_manifest_path != remote_manifest_path:
+                raise ValueError("archive version was already prepared with different metadata")
+        else:
+            row.manifest = manifest.as_dict()
+            row.remote_manifest_path = remote_manifest_path
+        row.updated_at = prepared_at
+        return await self._commit(row)
+
+    async def save_uploaded(self, job_id: uuid.UUID, token: uuid.UUID, uploaded_at: datetime) -> ArchiveRecord:
+        row = await self._owned(job_id, token)
+        if row.manifest is None or row.remote_manifest_path is None:
+            raise ValueError("archive manifest must be prepared before upload")
         row.state = "uploaded"
-        row.remote_manifest_path = remote_manifest_path
-        row.manifest = manifest.as_dict()
         row.uploaded_at = uploaded_at
         row.updated_at = uploaded_at
         return await self._commit(row)
 
-    async def save_verified(self, job_id: uuid.UUID, verified_at: datetime) -> ArchiveRecord:
-        row = await self._require(job_id)
+    async def save_verified(self, job_id: uuid.UUID, token: uuid.UUID, verified_at: datetime) -> ArchiveRecord:
+        row = await self._owned(job_id, token)
         row.state = "verified"
         row.verified_at = verified_at
+        row.lease_token = None
+        row.lease_until = None
         row.last_error = None
         row.updated_at = verified_at
         return await self._commit(row)
@@ -349,46 +650,93 @@ class SqlAlchemyJobArchiveRepository:
     async def save_failed(
         self,
         job_id: uuid.UUID,
+        token: uuid.UUID,
         error: str,
         failed_at: datetime,
-        *,
-        remote_manifest_path: str | None = None,
-        manifest: ArchiveManifest | None = None,
     ) -> ArchiveRecord:
-        row = await self._require(job_id)
+        row = await self._require(job_id, for_update=True)
+        if row.state in TERMINAL_ARCHIVE_STATES:
+            return _record_from_row(row)
+        self._assert_owner(row, token)
         row.state = "failed"
         row.last_error = error
+        row.lease_token = None
+        row.lease_until = None
         row.updated_at = failed_at
-        if remote_manifest_path is not None:
-            row.remote_manifest_path = remote_manifest_path
-        if manifest is not None:
-            row.manifest = manifest.as_dict()
         return await self._commit(row)
 
-    async def save_purged_paths(
+    async def claim_purge_path(
         self,
         job_id: uuid.UUID,
-        purged_paths: tuple[str, ...],
+        relative_path: str,
+        token: uuid.UUID,
+        claimed_at: datetime,
+        lease_until: datetime,
+    ) -> ArchiveClaim:
+        safe_path = _validate_relative_path(relative_path)
+        row = await self._require(job_id, for_update=True)
+        record = _record_from_row(row)
+        if record.state != "verified" or safe_path in record.purged_paths:
+            return ArchiveClaim(False, record)
+        if _lease_active(record, claimed_at):
+            return ArchiveClaim(False, record)
+        if record.purge_pending_path is not None and record.purge_pending_path != safe_path:
+            return ArchiveClaim(False, record)
+        row.purge_pending_path = safe_path
+        row.lease_token = token
+        row.lease_until = lease_until
+        row.updated_at = claimed_at
+        return ArchiveClaim(True, await self._commit(row))
+
+    async def complete_purge_path(
+        self,
+        job_id: uuid.UUID,
+        relative_path: str,
+        token: uuid.UUID,
         *,
         fully_purged: bool,
         purged_at: datetime,
     ) -> ArchiveRecord:
-        row = await self._require(job_id)
+        safe_path = _validate_relative_path(relative_path)
+        row = await self._owned(job_id, token)
+        if row.purge_pending_path != safe_path:
+            raise ArchiveLeaseLost("purge intent no longer matches this artifact")
+        purged_paths = list(row.purged_paths or [])
+        if safe_path not in purged_paths:
+            purged_paths.append(safe_path)
+        row.purged_paths = purged_paths
         row.state = "purged" if fully_purged else "verified"
-        row.purged_paths = list(purged_paths)
         row.purged_at = purged_at if fully_purged else None
+        row.purge_pending_path = None
+        row.lease_token = None
+        row.lease_until = None
         row.updated_at = purged_at
         return await self._commit(row)
 
-    async def _find(self, job_id: uuid.UUID) -> JobArchive | None:
-        result = await self._session.execute(select(JobArchive).where(JobArchive.job_id == job_id))
+    async def _find(self, job_id: uuid.UUID, *, for_update: bool = False) -> JobArchive | None:
+        statement = select(JobArchive).where(JobArchive.job_id == job_id)
+        if for_update:
+            statement = statement.with_for_update()
+        result = await self._session.execute(statement)
         return result.scalar_one_or_none()
 
-    async def _require(self, job_id: uuid.UUID) -> JobArchive:
-        row = await self._find(job_id)
+    async def _require(self, job_id: uuid.UUID, *, for_update: bool = False) -> JobArchive:
+        row = await self._find(job_id, for_update=for_update)
         if row is None:
             raise LookupError(f"job archive not found: {job_id}")
         return row
+
+    async def _owned(self, job_id: uuid.UUID, token: uuid.UUID) -> JobArchive:
+        row = await self._require(job_id, for_update=True)
+        if row.state in TERMINAL_ARCHIVE_STATES and row.lease_token is None:
+            raise ArchiveLeaseLost("archive is already terminal")
+        self._assert_owner(row, token)
+        return row
+
+    @staticmethod
+    def _assert_owner(row: JobArchive, token: uuid.UUID) -> None:
+        if row.lease_token != token:
+            raise ArchiveLeaseLost("archive lease belongs to another process")
 
     async def _commit(self, row: JobArchive) -> ArchiveRecord:
         try:
@@ -401,7 +749,13 @@ class SqlAlchemyJobArchiveRepository:
 
 
 def _validate_artifact(artifact: ArchiveArtifact) -> ArchiveArtifact:
-    value = artifact.relative_path
+    return ArchiveArtifact(
+        _validate_relative_path(artifact.relative_path),
+        _parse_retention_class(artifact.retention_class),
+    )
+
+
+def _validate_relative_path(value: str) -> str:
     posix_path = PurePosixPath(value)
     windows_path = PureWindowsPath(value)
     if (
@@ -413,13 +767,28 @@ def _validate_artifact(artifact: ArchiveArtifact) -> ArchiveArtifact:
         or any(part in {"", ".", ".."} for part in posix_path.parts)
     ):
         raise InvalidArchivePath(f"unsafe archive path: {value!r}")
-    if artifact.retention_class not in {"final", "intermediate"}:
-        raise ValueError(f"unsupported retention class: {artifact.retention_class}")
-    return ArchiveArtifact(posix_path.as_posix(), artifact.retention_class)
+    return posix_path.as_posix()
+
+
+def _parse_retention_class(value: object) -> RetentionClass:
+    if value not in {"final", "intermediate"}:
+        raise ValueError(f"unsupported retention class: {value!r}")
+    return cast(RetentionClass, value)
+
+
+def _parse_archive_state(value: object) -> ArchiveState:
+    if value not in {"pending", "uploaded", "verified", "purged", "failed"}:
+        raise ValueError(f"unsupported archive state: {value!r}")
+    return cast(ArchiveState, value)
 
 
 def _retention_for(retention_class: RetentionClass) -> timedelta:
-    return FINAL_RETENTION if retention_class == "final" else INTERMEDIATE_RETENTION
+    parsed = _parse_retention_class(retention_class)
+    if parsed == "final":
+        return FINAL_RETENTION
+    if parsed == "intermediate":
+        return INTERMEDIATE_RETENTION
+    raise AssertionError("retention class parser returned an impossible value")
 
 
 def _validate_sha256(value: str) -> str:
@@ -439,19 +808,43 @@ def _serialize_manifest(manifest: ArchiveManifest) -> bytes:
 
 
 def _record_from_row(row: JobArchive) -> ArchiveRecord:
+    purged_paths = tuple(_validate_relative_path(str(path)) for path in (row.purged_paths or ()))
     return ArchiveRecord(
         job_id=row.job_id,
-        state=row.state,  # type: ignore[arg-type]
-        remote_manifest_path=row.remote_manifest_path,
+        state=_parse_archive_state(row.state),
+        remote_manifest_path=(
+            _validate_relative_path(row.remote_manifest_path) if row.remote_manifest_path is not None else None
+        ),
         manifest=ArchiveManifest.from_dict(row.manifest) if row.manifest else None,
         attempt_count=row.attempt_count,
-        uploaded_at=row.uploaded_at,
-        verified_at=row.verified_at,
-        purged_at=row.purged_at,
-        purged_paths=tuple(row.purged_paths or ()),
+        uploaded_at=_optional_db_datetime(row.uploaded_at),
+        verified_at=_optional_db_datetime(row.verified_at),
+        purged_at=_optional_db_datetime(row.purged_at),
+        purged_paths=purged_paths,
+        lease_token=row.lease_token,
+        lease_until=_optional_db_datetime(row.lease_until),
+        purge_pending_path=(
+            _validate_relative_path(row.purge_pending_path) if row.purge_pending_path is not None else None
+        ),
         last_error=row.last_error,
-        updated_at=row.updated_at,
+        updated_at=_db_datetime(row.updated_at),
     )
+
+
+def _lease_active(record: ArchiveRecord, now: datetime) -> bool:
+    return (
+        record.lease_token is not None and record.lease_until is not None and _as_utc(record.lease_until) > _as_utc(now)
+    )
+
+
+def _db_datetime(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _optional_db_datetime(value: datetime | None) -> datetime | None:
+    return _db_datetime(value) if value is not None else None
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -462,3 +855,11 @@ def _as_utc(value: datetime) -> datetime:
 
 def _format_utc(value: datetime) -> str:
     return _as_utc(value).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _sha256_path(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()

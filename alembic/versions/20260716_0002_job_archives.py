@@ -36,11 +36,22 @@ def upgrade() -> None:
         sa.Column("uploaded_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("verified_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("purged_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("lease_token", sa.Uuid(), nullable=True),
+        sa.Column("lease_until", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("purge_pending_path", sa.Text(), nullable=True),
         sa.Column("last_error", sa.Text(), nullable=True),
         sa.UniqueConstraint("job_id", name="uq_job_archive_job_id"),
         sa.CheckConstraint(
             "state IN ('pending', 'uploaded', 'verified', 'purged', 'failed')",
             name="ck_job_archive_state",
+        ),
+        sa.CheckConstraint(
+            "(lease_token IS NULL AND lease_until IS NULL) OR (lease_token IS NOT NULL AND lease_until IS NOT NULL)",
+            name="ck_job_archive_lease_pair",
+        ),
+        sa.CheckConstraint(
+            "purge_pending_path IS NULL OR lease_token IS NOT NULL",
+            name="ck_job_archive_purge_intent_lease",
         ),
     )
     op.create_index(

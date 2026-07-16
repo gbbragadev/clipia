@@ -8,6 +8,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+from typing import Any
 
 import pytest
 import sqlalchemy as sa
@@ -20,9 +21,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.models import Job, JobArchive, User
 from app.services.job_archive import (
     ArchiveArtifact,
+    ArchiveClaim,
     ArchiveManifest,
     ArchiveRecord,
     ArchiveService,
+    ArtifactManifest,
     InvalidArchivePath,
     RemoteObject,
     SqlAlchemyJobArchiveRepository,
@@ -82,23 +85,58 @@ class MemoryUploader:
             sha256=hashlib.sha256(payload).hexdigest(),
         )
 
-    def stat(self, remote_path: str) -> RemoteObject | None:
-        if self.missing_path and remote_path.endswith(self.missing_path):
-            return None
-        return self.remote.get(remote_path)
+    def verify_file(
+        self,
+        relative_path: str,
+        remote_path: str,
+        *,
+        expected_size: int,
+        expected_sha256: str,
+    ) -> None:
+        remote = None if self.missing_path and remote_path.endswith(self.missing_path) else self.remote.get(remote_path)
+        if remote is None:
+            raise RuntimeError(f"missing remote object: {remote_path}")
+        if remote.size != expected_size:
+            raise RuntimeError(f"size mismatch for remote object: {remote_path}")
+        if remote.sha256 != expected_sha256:
+            raise RuntimeError(f"SHA-256 mismatch for remote object: {remote_path}")
+
+    def verify_payload(self, remote_path: str, payload: bytes) -> None:
+        remote = self.remote.get(remote_path)
+        if remote is None:
+            raise RuntimeError(f"missing remote object: {remote_path}")
+        assert remote.size == len(payload)
+        assert remote.sha256 == hashlib.sha256(payload).hexdigest()
 
 
 class MemoryArchiveRepository:
-    def __init__(self, events: list[str], *, fail_verified: bool = False) -> None:
+    def __init__(
+        self,
+        events: list[str],
+        *,
+        fail_verified: bool = False,
+        fail_purge_complete: bool = False,
+    ) -> None:
         self.events = events
         self.fail_verified = fail_verified
+        self.fail_purge_complete = fail_purge_complete
         self.records: dict[uuid.UUID, ArchiveRecord] = {}
 
     async def get(self, job_id: uuid.UUID) -> ArchiveRecord | None:
         return self.records.get(job_id)
 
-    async def save_pending(self, job_id: uuid.UUID, attempted_at: datetime) -> ArchiveRecord:
+    async def claim_archive(
+        self,
+        job_id: uuid.UUID,
+        token: uuid.UUID,
+        claimed_at: datetime,
+        lease_until: datetime,
+    ) -> ArchiveClaim:
         previous = self.records.get(job_id)
+        if previous is not None and previous.state in {"verified", "purged"}:
+            return ArchiveClaim(False, previous)
+        if previous is not None and previous.lease_until is not None and previous.lease_until > claimed_at:
+            return ArchiveClaim(False, previous)
         record = ArchiveRecord(
             job_id=job_id,
             state="pending",
@@ -109,8 +147,29 @@ class MemoryArchiveRepository:
             verified_at=previous.verified_at if previous else None,
             purged_at=previous.purged_at if previous else None,
             purged_paths=previous.purged_paths if previous else (),
+            lease_token=token,
+            lease_until=lease_until,
+            purge_pending_path=None,
             last_error=None,
-            updated_at=attempted_at,
+            updated_at=claimed_at,
+        )
+        self.records[job_id] = record
+        return ArchiveClaim(True, record)
+
+    async def save_prepared(
+        self,
+        job_id: uuid.UUID,
+        token: uuid.UUID,
+        remote_manifest_path: str,
+        manifest: ArchiveManifest,
+        prepared_at: datetime,
+    ) -> ArchiveRecord:
+        assert self.records[job_id].lease_token == token
+        record = replace(
+            self.records[job_id],
+            remote_manifest_path=remote_manifest_path,
+            manifest=manifest,
+            updated_at=prepared_at,
         )
         self.records[job_id] = record
         return record
@@ -118,22 +177,26 @@ class MemoryArchiveRepository:
     async def save_uploaded(
         self,
         job_id: uuid.UUID,
-        remote_manifest_path: str,
-        manifest: ArchiveManifest,
+        token: uuid.UUID,
         uploaded_at: datetime,
     ) -> ArchiveRecord:
+        assert self.records[job_id].lease_token == token
         record = replace(
             self.records[job_id],
             state="uploaded",
-            remote_manifest_path=remote_manifest_path,
-            manifest=manifest,
             uploaded_at=uploaded_at,
             updated_at=uploaded_at,
         )
         self.records[job_id] = record
         return record
 
-    async def save_verified(self, job_id: uuid.UUID, verified_at: datetime) -> ArchiveRecord:
+    async def save_verified(
+        self,
+        job_id: uuid.UUID,
+        token: uuid.UUID,
+        verified_at: datetime,
+    ) -> ArchiveRecord:
+        assert self.records[job_id].lease_token == token
         if self.fail_verified:
             self.fail_verified = False
             raise RuntimeError("simulated manifest persistence failure")
@@ -142,6 +205,8 @@ class MemoryArchiveRepository:
             self.records[job_id],
             state="verified",
             verified_at=verified_at,
+            lease_token=None,
+            lease_until=None,
             updated_at=verified_at,
         )
         self.records[job_id] = record
@@ -150,36 +215,70 @@ class MemoryArchiveRepository:
     async def save_failed(
         self,
         job_id: uuid.UUID,
+        token: uuid.UUID,
         error: str,
         failed_at: datetime,
-        *,
-        remote_manifest_path: str | None = None,
-        manifest: ArchiveManifest | None = None,
     ) -> ArchiveRecord:
+        if self.records[job_id].state in {"verified", "purged"}:
+            return self.records[job_id]
+        assert self.records[job_id].lease_token == token
         record = replace(
             self.records[job_id],
             state="failed",
-            remote_manifest_path=remote_manifest_path or self.records[job_id].remote_manifest_path,
-            manifest=manifest or self.records[job_id].manifest,
+            lease_token=None,
+            lease_until=None,
             last_error=error,
             updated_at=failed_at,
         )
         self.records[job_id] = record
         return record
 
-    async def save_purged_paths(
+    async def claim_purge_path(
         self,
         job_id: uuid.UUID,
-        purged_paths: tuple[str, ...],
+        relative_path: str,
+        token: uuid.UUID,
+        claimed_at: datetime,
+        lease_until: datetime,
+    ) -> ArchiveClaim:
+        current = self.records[job_id]
+        if current.lease_until is not None and current.lease_until > claimed_at:
+            return ArchiveClaim(False, current)
+        self.events.append(f"persist:purge-intent:{relative_path}")
+        record = replace(
+            current,
+            lease_token=token,
+            lease_until=lease_until,
+            purge_pending_path=relative_path,
+            updated_at=claimed_at,
+        )
+        self.records[job_id] = record
+        return ArchiveClaim(True, record)
+
+    async def complete_purge_path(
+        self,
+        job_id: uuid.UUID,
+        relative_path: str,
+        token: uuid.UUID,
         *,
         fully_purged: bool,
         purged_at: datetime,
     ) -> ArchiveRecord:
+        current = self.records[job_id]
+        assert current.lease_token == token
+        if self.fail_purge_complete:
+            self.fail_purge_complete = False
+            raise RuntimeError("simulated purge completion persistence failure")
+        purged_paths = tuple(dict.fromkeys((*current.purged_paths, relative_path)))
+        self.events.append(f"persist:purged:{relative_path}")
         record = replace(
-            self.records[job_id],
+            current,
             state="purged" if fully_purged else "verified",
             purged_paths=purged_paths,
             purged_at=purged_at if fully_purged else None,
+            lease_token=None,
+            lease_until=None,
+            purge_pending_path=None,
             updated_at=purged_at,
         )
         self.records[job_id] = record
@@ -213,6 +312,7 @@ def make_service(
     mismatch_path: str | None = None,
     missing_path: str | None = None,
     fail_verified: bool = False,
+    fail_purge_complete: bool = False,
 ) -> tuple[ArchiveService, MemoryFileSystem, MemoryArchiveRepository, MemoryUploader, FrozenClock, list[str]]:
     events: list[str] = []
     filesystem = MemoryFileSystem(
@@ -224,7 +324,11 @@ def make_service(
         },
         events,
     )
-    repository = MemoryArchiveRepository(events, fail_verified=fail_verified)
+    repository = MemoryArchiveRepository(
+        events,
+        fail_verified=fail_verified,
+        fail_purge_complete=fail_purge_complete,
+    )
     uploader = MemoryUploader(
         filesystem,
         fail_path=fail_path,
@@ -413,7 +517,7 @@ async def test_sqlalchemy_repository_keeps_one_durable_archive_row_per_job(
     rows = (await db_session.execute(sa.select(JobArchive).where(JobArchive.job_id == job.id))).scalars().all()
     assert first.state == "verified"
     assert second.state == "verified"
-    assert second.attempt_count == 2
+    assert second.attempt_count == 1
     assert len(rows) == 1
     assert rows[0].manifest is not None
     assert rows[0].remote_manifest_path == f"clipia-archive/{job.id}/20260716T120000Z/manifest.json"
@@ -473,6 +577,9 @@ def test_job_archive_migration_is_pinned_reversible_and_single_head(monkeypatch:
             "uploaded_at",
             "verified_at",
             "purged_at",
+            "lease_token",
+            "lease_until",
+            "purge_pending_path",
             "last_error",
         } == set(columns)
         assert columns["state"]["nullable"] is False
@@ -511,3 +618,118 @@ def test_job_archive_migration_emits_postgres_ddl(monkeypatch: pytest.MonkeyPatc
     assert "UNIQUE (job_id)" in ddl
     assert "FOREIGN KEY(job_id) REFERENCES jobs (id) ON DELETE CASCADE" in ddl
     assert "DROP TABLE job_archives" in ddl
+
+
+def test_persisted_retention_class_fails_closed_when_unknown() -> None:
+    with pytest.raises(ValueError, match="retention"):
+        ArtifactManifest.from_dict(
+            {
+                "relative_path": "jobs/4ac/final.mp4",
+                "retention_class": "future-final-policy",
+                "size": 11,
+                "sha256": "a" * 64,
+            }
+        )
+
+
+@pytest.mark.asyncio
+async def test_verified_archive_is_terminal_and_retry_does_not_upload_or_increment_attempt() -> None:
+    service, _filesystem, _repository, uploader, clock, _events = make_service()
+    verified = await service.archive(JOB_ID, artifacts(), application_commit="abc1234")
+    uploaded_paths = set(uploader.remote)
+    clock.now = NOW + timedelta(days=1)
+
+    retried = await service.archive(JOB_ID, artifacts(), application_commit="abc1234")
+
+    assert verified.state == "verified"
+    assert retried.state == "verified"
+    assert retried.attempt_count == 1
+    assert retried.remote_manifest_path == verified.remote_manifest_path
+    assert set(uploader.remote) == uploaded_paths
+
+
+@pytest.mark.asyncio
+async def test_failed_archive_retry_reuses_the_exact_manifest_version() -> None:
+    service, _filesystem, _repository, uploader, clock, _events = make_service(mismatch_path="jobs/4ac/final.mp4")
+    failed = await service.archive(JOB_ID, artifacts(), application_commit="abc1234")
+    assert failed.state == "failed"
+    assert failed.manifest is not None
+    first_manifest_path = failed.remote_manifest_path
+    uploader.mismatch_path = None
+    clock.now = NOW + timedelta(days=1)
+
+    retried = await service.archive(JOB_ID, artifacts(), application_commit="abc1234")
+
+    assert retried.state == "verified"
+    assert retried.remote_manifest_path == first_manifest_path
+    assert retried.manifest == failed.manifest
+
+
+@pytest.mark.asyncio
+async def test_purge_persists_per_artifact_intent_before_deletion() -> None:
+    service, _filesystem, _repository, _uploader, clock, events = make_service()
+    await service.archive(JOB_ID, artifacts(), application_commit="abc1234")
+    clock.now = NOW + timedelta(days=30)
+
+    await service.purge_eligible(JOB_ID)
+
+    intent = "persist:purge-intent:jobs/4ac/project/timeline.json"
+    deletion = "delete:jobs/4ac/project/timeline.json"
+    completion = "persist:purged:jobs/4ac/project/timeline.json"
+    assert events.index(intent) < events.index(deletion) < events.index(completion)
+
+
+@pytest.mark.asyncio
+async def test_purge_retry_completes_durable_intent_after_crash_without_duplicate_delete() -> None:
+    service, filesystem, repository, _uploader, clock, _events = make_service(fail_purge_complete=True)
+    await service.archive(JOB_ID, artifacts(), application_commit="abc1234")
+    clock.now = NOW + timedelta(days=30)
+
+    with pytest.raises(RuntimeError, match="purge completion persistence failure"):
+        await service.purge_eligible(JOB_ID)
+
+    interrupted = await repository.get(JOB_ID)
+    assert interrupted is not None
+    assert interrupted.purge_pending_path == "jobs/4ac/project/timeline.json"
+    assert interrupted.purged_paths == ()
+    assert filesystem.deleted == ["jobs/4ac/project/timeline.json"]
+
+    clock.now += timedelta(minutes=16)
+    assert await service.purge_eligible(JOB_ID) == ()
+    resumed = await repository.get(JOB_ID)
+    assert resumed is not None
+    assert resumed.purge_pending_path is None
+    assert resumed.purged_paths == ("jobs/4ac/project/timeline.json",)
+    assert filesystem.deleted == ["jobs/4ac/project/timeline.json"]
+
+
+@pytest.mark.asyncio
+async def test_sqlalchemy_archive_claim_serializes_publishers_without_incrementing_busy_attempt(
+    test_db: dict[str, Any],
+    verified_user: User,
+) -> None:
+    session_factory = test_db["session_factory"]
+    async with session_factory() as setup:
+        job = Job(
+            user_id=verified_user.id,
+            topic="Concurrent archive",
+            style="educational",
+            duration_target=30,
+            status="completed",
+        )
+        setup.add(job)
+        await setup.commit()
+        job_id = job.id
+
+    token_one = uuid.uuid4()
+    token_two = uuid.uuid4()
+    async with session_factory() as first_session, session_factory() as second_session:
+        first_repository = SqlAlchemyJobArchiveRepository(first_session)
+        second_repository = SqlAlchemyJobArchiveRepository(second_session)
+        first = await first_repository.claim_archive(job_id, token_one, NOW, NOW + timedelta(hours=1))
+        second = await second_repository.claim_archive(job_id, token_two, NOW, NOW + timedelta(hours=1))
+
+    assert first.acquired is True
+    assert second.acquired is False
+    assert second.record.attempt_count == 1
+    assert second.record.lease_token == token_one
