@@ -18,6 +18,7 @@
     RestoreResultPath = 'C:\ProgramData\ClipiaAlwaysOn\restore-tests\latest.json'
     SampleProjectPath = 'C:\Services\clipia\scripts\fixtures\restore-sample-project'
     DockerEnvPath = 'C:\ProgramData\ClipiaAlwaysOn\secrets\docker.env'
+    RcloneConfigPath = 'C:\ProgramData\ClipiaAlwaysOn\secrets\rclone.conf'
 
     MediaShareAccount = 'clipia-media'
     MediaSharePassword = 'CHANGE_ME_DIFFERENT_LONG_RANDOM_PASSWORD'
@@ -56,6 +57,7 @@
         BACKUP_ROOT = 'C:\ProgramData\ClipiaAlwaysOn\backups'
         RESTORE_RESULT_PATH = 'C:\ProgramData\ClipiaAlwaysOn\restore-tests\latest.json'
         RCLONE_CRYPT_REMOTE = 'gdrive-crypt:always-on'
+        RCLONE_CONFIG = 'C:\ProgramData\ClipiaAlwaysOn\secrets\rclone.conf'
         RESTORE_POSTGRES_ADMIN_URL = 'postgresql://restore:CHANGE_ME@127.0.0.1:5436/postgres'
         JWT_SECRET = 'CHANGE_ME_AT_LEAST_32_RANDOM_CHARACTERS'
         CORS_ORIGINS = 'https://clipia.example.com'
@@ -72,16 +74,12 @@
             PORT = '8000'
             DB_PATH = 'C:\ProgramData\ClipiaAlwaysOn\data\status-page\status.db'
             CONFIG_PATH = 'C:\Services\status-page\apps\api\config.yaml'
-            WEB_ORIGIN = 'https://status.example.com'
+            WEB_ORIGIN = 'CHANGE_ME_STATUS_PUBLIC_ORIGIN'
             CLIPIA_ORIGIN = 'http://127.0.0.1:8005'
             TRACO_LANDING_ORIGIN = 'http://127.0.0.1:3011'
             TRACO_APP_ORIGIN = 'http://127.0.0.1:3010'
             OPS_COMPANION_ORIGIN = 'http://127.0.0.1:8090'
             KINDLE_ALLOWED_CIDRS = '127.0.0.0/8,::1/128,192.168.3.0/24,100.64.0.0/10'
-            EVOLUTION_API_URL = 'http://127.0.0.1:8080'
-            EVOLUTION_INSTANCE = ''
-            EVOLUTION_API_KEY = ''
-            WHATSAPP_TO = '5545998296112'
         }
     }
 

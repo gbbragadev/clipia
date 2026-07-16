@@ -59,11 +59,20 @@ Configure o `rclone crypt` fora dos repositorios. O runtime usa
 `RCLONE_CRYPT_REMOTE`, por exemplo `gdrive-crypt:always-on`, nunca o remote puro:
 
 ```powershell
-rclone config
-rclone lsd gdrive-crypt:always-on
+$rcloneConfig = 'C:\ProgramData\ClipiaAlwaysOn\secrets\rclone.conf'
+rclone config --config $rcloneConfig
+rclone lsd gdrive-crypt:always-on --config $rcloneConfig
 ```
 
+Grave o mesmo caminho em `RcloneConfigPath` e `Environment.RCLONE_CONFIG` no
+PSD1. O bootstrap aplica ACL para a conta `clipia-services`; assim, backup e
+arquivo nao dependem do `%APPDATA%` do administrador que executou o assistente.
 Use `copy`/`copyto` versionado. Nao use `rclone sync` em arquivo ou backup.
+
+No `TaskEnvironment.StatusPage`, substitua `WEB_ORIGIN` pelo hostname publico
+real. Para alertas, configure `EVOLUTION_API_URL`, `EVOLUTION_INSTANCE`,
+`EVOLUTION_API_KEY` e `WHATSAPP_TO` nesse bloco privado antes do corte. Valores
+vazios nao sao exportados e nao sobrescrevem o `.env` ignorado do painel.
 
 ## Instalacao
 
@@ -97,7 +106,12 @@ Get-ScheduledTask -TaskName 'AlwaysOn-*' | Start-ScheduledTask
 Get-Content 'C:\ProgramData\ClipiaAlwaysOn\restore-tests\latest.json'
 ```
 
-Depois desligue o desktop e rode uma vez com `-AllowRenderTest`. O arquivo
+O teste de fallback precisa tornar o desktop incapaz de responder ao WoL: pare o
+worker, desligue o desktop e desconecte temporariamente o cabo Ethernet (ou a
+energia). Apenas desligar nao basta quando WoL esta correto. Aguarde mais de 90
+segundos, confirme que `http://127.0.0.1:8090/health/desktop` responde 503 e rode
+uma vez com `-AllowRenderTest`. Depois do teste, reconecte cabo/energia e valide
+o WoL separadamente. O arquivo
 privado `render-smoke.json` contem apenas `base_url`, `email`, `password` e,
 opcionalmente, `generation_payload`. O teste confirma espera do WoL, destino
 persistido `notebook`, uma unica publicacao/debito e conclusao do render curto.
@@ -109,6 +123,53 @@ persistido `notebook`, uma unica publicacao/debito e conclusao do render curto.
 O gate de corte exige ainda login Clipia, consulta real do Traco, alertas
 interno/externo, `/kindle` publico em 404, reserva de 150 GiB, reboot sem login e
 uso simultaneo do Windows por outra conta.
+
+## Recuperacao real de desastre
+
+`RestoreDrill` nunca altera os bancos ativos. Para recuperar producao, primeiro
+execute o drill no mesmo backup e confirme `status=complete`. Em manutencao,
+com o tunnel retirado do ar, use o backup local verificado abaixo. Os dumps de
+seguranca pre-restore permitem voltar ao estado imediatamente anterior:
+
+```powershell
+$config = Import-PowerShellDataFile $private
+$backup = Get-ChildItem $config.BackupRoot -Directory |
+  Where-Object { Test-Path (Join-Path $_.FullName '.offsite-verified.json') } |
+  Sort-Object Name -Descending | Select-Object -First 1
+if (-not $backup) { throw 'Nenhum backup verificado.' }
+
+$maintenance = Join-Path $config.BackupRoot ('pre-restore-' + (Get-Date -Format yyyyMMddTHHmmss))
+New-Item -ItemType Directory -Path $maintenance | Out-Null
+$clipiaUrl = [string]$config.Environment.CLIPIA_DATABASE_URL
+$tracoUrl = [string]$config.Environment.TRACO_DATABASE_URL
+$statusPath = [string]$config.StatusDatabasePath
+$clipiaBefore = Join-Path $maintenance 'clipia-before.dump'
+$tracoBefore = Join-Path $maintenance 'traco-before.dump'
+$statusBefore = Join-Path $maintenance 'status-before.sqlite'
+Get-ScheduledTask -TaskName 'AlwaysOn-Clipia-*','AlwaysOn-Traco-Stack','AlwaysOn-StatusPage' |
+  Stop-ScheduledTask
+
+pg_dump --format=custom "--file=$clipiaBefore" $clipiaUrl
+pg_dump --format=custom "--file=$tracoBefore" $tracoUrl
+sqlite3 $statusPath ".backup '$statusBefore'"
+
+pg_restore --exit-on-error --clean --if-exists --no-owner --no-privileges `
+  "--dbname=$clipiaUrl" (Join-Path $backup.FullName 'clipia.dump')
+pg_restore --exit-on-error --clean --if-exists --no-owner --no-privileges `
+  "--dbname=$tracoUrl" (Join-Path $backup.FullName 'traco.dump')
+$statusBackup = Join-Path $backup.FullName 'status-page.sqlite'
+sqlite3 $statusPath ".restore '$statusBackup'"
+
+Set-Location $config.ClipiaRoot
+& '.\.venv312\Scripts\python.exe' -m alembic upgrade head
+Get-ScheduledTask -TaskName 'AlwaysOn-Data','AlwaysOn-Clipia-*','AlwaysOn-Traco-Stack','AlwaysOn-StatusPage' |
+  Start-ScheduledTask
+& "$root\scripts\notebook\smoke-always-on.ps1" -SecretsPath $private
+```
+
+Se o backup existir apenas no Drive, copie uma versao exata para um diretorio
+novo com `rclone copy --immutable --config $config.RcloneConfigPath`; nunca use
+`sync`. Nao apague o backup nem `pre-restore-*` durante a recuperacao.
 
 ## Ethernet, Tailscale e Wake-on-LAN
 

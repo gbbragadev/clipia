@@ -16,7 +16,7 @@ function Set-EnvironmentMap {
     if ($Map -isnot [hashtable]) { return }
     $selected = if ($Keys) { $Keys } else { @($Map.Keys) }
     foreach ($key in $selected) {
-        if ($Map.ContainsKey($key) -and $null -ne $Map[$key]) {
+        if ($Map.ContainsKey($key) -and -not [string]::IsNullOrWhiteSpace([string]$Map[$key])) {
             Set-Item -Path "env:$key" -Value ([string]$Map[$key])
         }
     }
@@ -108,6 +108,16 @@ switch ($TaskName) {
         [void](Assert-NotPlaceholder -Value $statusJwt -Name 'StatusPage.JWT_SECRET')
         if ($statusPassword.Length -lt 12) { throw 'StatusPage.APP_PASSWORD precisa ter no minimo 12 caracteres.' }
         if ($statusJwt.Length -lt 32) { throw 'StatusPage.JWT_SECRET precisa ter no minimo 32 caracteres.' }
+        foreach ($key in @(
+            'WEB_ORIGIN', 'CLIPIA_ORIGIN', 'TRACO_LANDING_ORIGIN',
+            'TRACO_APP_ORIGIN', 'OPS_COMPANION_ORIGIN', 'KINDLE_ALLOWED_CIDRS'
+        )) {
+            [void](Assert-NotPlaceholder -Value (Get-CurrentEnvironmentValue -Name $key) -Name "StatusPage.$key")
+        }
+        $expectedStatusOrigin = "https://$([string]$config.CloudflareHosts.Status)"
+        if ((Get-CurrentEnvironmentValue -Name 'WEB_ORIGIN').TrimEnd('/') -ne $expectedStatusOrigin) {
+            throw 'StatusPage.WEB_ORIGIN precisa corresponder ao hostname publico configurado.'
+        }
         $apiRoot = Join-Path $statusRoot 'apps\api'
         $exe = Join-Path $apiRoot 'status-page.exe'
         Set-Location $apiRoot

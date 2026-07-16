@@ -26,6 +26,7 @@ $backupRoot = [string](Get-RequiredConfigValue -Config $config -Name 'BackupRoot
 $restoreResult = [string](Get-RequiredConfigValue -Config $config -Name 'RestoreResultPath')
 $serviceRuntime = [string](Get-RequiredConfigValue -Config $config.Environment -Name 'SERVICE_RUNTIME_DIR')
 $dockerEnvPath = [string](Get-RequiredConfigValue -Config $config -Name 'DockerEnvPath')
+$rcloneConfigPath = [string](Get-RequiredConfigValue -Config $config -Name 'RcloneConfigPath')
 $cloudflareCredential = [string](Get-RequiredConfigValue -Config $config -Name 'CloudflareCredentialsPath')
 $logPath = Join-Path $RuntimeRoot 'logs\bootstrap.jsonl'
 
@@ -102,7 +103,7 @@ foreach ($path in $writablePaths) {
     }
 }
 
-foreach ($privateFile in @($resolvedSecrets, $dockerEnvPath, $cloudflareCredential)) {
+foreach ($privateFile in @($resolvedSecrets, $dockerEnvPath, $cloudflareCredential, $rcloneConfigPath)) {
     if (-not $WhatIfPreference -and -not (Test-Path -LiteralPath $privateFile -PathType Leaf)) {
         throw 'Arquivo privado operacional ausente.'
     }

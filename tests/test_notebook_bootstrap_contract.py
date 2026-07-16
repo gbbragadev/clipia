@@ -98,11 +98,15 @@ def test_private_runtime_paths_are_explicit_and_outside_repositories() -> None:
     assert "Set-ConfiguredEnvironment -All" not in service_runner
     assert "StatusPage.APP_PASSWORD" in service_runner
     assert "StatusPage.JWT_SECRET" in service_runner
+    assert "StatusPage.WEB_ORIGIN" in service_runner
+    assert "RcloneConfigPath" in read("bootstrap-notebook.ps1")
     assert "foreach ($entry in $config.Environment.GetEnumerator())" not in service_runner
     assert "-Mode StartRestore" in service_runner and "-Mode StopRestore" in service_runner
 
     for script in ("_run-backend.ps1", "_run-worker.ps1", "_run-frontend.ps1"):
         assert "SERVICE_RUNTIME_DIR" in (ROOT / "scripts" / script).read_text(encoding="utf-8")
+    assert "CLOUDFLARE_API_TOKEN" not in (ROOT / "scripts" / "_run-backend.ps1").read_text(encoding="utf-8")
+    assert "CLOUDFLARE_API_TOKEN" not in (ROOT / "scripts" / "_run-worker.ps1").read_text(encoding="utf-8")
 
     template = read("always-on.config.example.psd1")
     for key in (
@@ -113,6 +117,7 @@ def test_private_runtime_paths_are_explicit_and_outside_repositories() -> None:
         "BACKEND_URL",
         "TRUSTED_HOSTS",
         "TRACO_WEB_DATABASE_URL",
+        "RCLONE_CONFIG",
     ):
         assert key in template
     assert "scripts\\fixtures\\restore-sample-project" in template

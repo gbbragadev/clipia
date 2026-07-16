@@ -2,7 +2,7 @@ param(
     [string]$Root = (Split-Path -Parent $PSScriptRoot)
 )
 
-$keys = @('OPEN_ROUTER_API_KEY','GROQ_API_KEY','ELEVENLABS_API_KEY','PEXELS_API_KEY','OPENAI_API_KEY','CLOUDFLARE_API_TOKEN','TURNSTILE_SECRET_KEY','METRICS_TOKEN','TRUSTED_HOSTS')
+$keys = @('OPEN_ROUTER_API_KEY','GROQ_API_KEY','ELEVENLABS_API_KEY','PEXELS_API_KEY','OPENAI_API_KEY','TURNSTILE_SECRET_KEY','METRICS_TOKEN','TRUSTED_HOSTS')
 foreach ($k in $keys) {
     $v = [Environment]::GetEnvironmentVariable($k, 'User')
     if ($v) { Set-Item -Path "env:$k" -Value $v }
