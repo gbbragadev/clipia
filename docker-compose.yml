@@ -3,7 +3,7 @@
 # Prod futura: "docker compose --profile prod up -d" (sobe tudo)
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:17-alpine
     environment:
       POSTGRES_USER: ${CLIPIA_POSTGRES_USER:-clipia}
       POSTGRES_PASSWORD: ${CLIPIA_POSTGRES_PASSWORD:-clipia_dev}
@@ -34,7 +34,7 @@ services:
       retries: 3
 
   restore-postgres:
-    image: postgres:16-alpine
+    image: postgres:17-alpine
     environment:
       POSTGRES_USER: ${RESTORE_POSTGRES_USER:-restore}
       POSTGRES_PASSWORD: ${RESTORE_POSTGRES_PASSWORD:-restore_dev}
