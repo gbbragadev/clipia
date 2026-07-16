@@ -48,7 +48,14 @@ function Test-MediaShare {
         $process.Kill()
         return $false
     }
-    return $process.ExitCode -eq 0
+    $exitCode = $process.ExitCode
+    if ($null -ne $exitCode) { return $exitCode -eq 0 }
+
+    # Some Windows PowerShell builds leave ExitCode null when Start-Process
+    # redirects both streams, even after WaitForExit reports completion.
+    $stdoutItem = Get-Item -LiteralPath $stdout -ErrorAction SilentlyContinue
+    $stderrItem = Get-Item -LiteralPath $stderr -ErrorAction SilentlyContinue
+    return $null -ne $stdoutItem -and $null -ne $stderrItem -and $stderrItem.Length -eq 0
 }
 
 while (-not ((Test-TcpPort -Port 15435) -and (Test-TcpPort -Port 16382) -and

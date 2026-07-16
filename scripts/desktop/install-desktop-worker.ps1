@@ -16,10 +16,10 @@ foreach ($key in @('ProjectRoot', 'PythonPath', 'RuntimePath', 'SshHost', 'SshUs
 
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Limited
-$logonTrigger = New-CimInstance -ClientOnly -Namespace 'root/Microsoft/Windows/TaskScheduler' `
-    -ClassName 'MSFT_TaskLogonTrigger' -Property @{ Enabled = $true; UserId = $identity.User.Value }
-$resumeTrigger = New-CimInstance -ClientOnly -Namespace 'root/Microsoft/Windows/TaskScheduler' `
-    -ClassName 'MSFT_TaskEventTrigger' -Property @{
+$logonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
+$resumeEventClass = Get-CimClass -Namespace 'root/Microsoft/Windows/TaskScheduler' `
+    -ClassName 'MSFT_TaskEventTrigger' -ErrorAction Stop
+$resumeTrigger = New-CimInstance -ClientOnly -CimClass $resumeEventClass -Property @{
         Enabled = $true
         Delay = 'PT10S'
         Subscription = '<QueryList><Query Id="0" Path="System"><Select Path="System">*[System[Provider[@Name="Microsoft-Windows-Power-Troubleshooter"] and EventID=1]]</Select></Query></QueryList>'
@@ -32,12 +32,10 @@ $taskSpecs = @(
     @{
         Name = 'AlwaysOn-Desktop-Tunnel'
         Script = Join-Path $PSScriptRoot 'run-notebook-tunnel.ps1'
-        Triggers = @($logonTrigger, $resumeTrigger)
     },
     @{
         Name = 'AlwaysOn-Desktop-Render'
         Script = Join-Path $PSScriptRoot 'run-render-worker.ps1'
-        Triggers = @($logonTrigger, $resumeTrigger)
     }
 )
 
@@ -55,9 +53,10 @@ foreach ($legacy in @('ClipIA Production', 'ClipIA Production Watchdog')) {
 foreach ($spec in $taskSpecs) {
     $arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$($spec.Script)`" -ConfigPath `"$resolvedConfig`""
     $action = New-ScheduledTaskAction -Execute $powerShell -Argument $arguments
+    $definition = New-ScheduledTask -Action $action -Trigger @($logonTrigger, $resumeTrigger) `
+        -Principal $principal -Settings $settings
     if ($PSCmdlet.ShouldProcess($spec.Name, 'Registrar tarefa interativa do worker opcional')) {
-        Register-ScheduledTask -TaskName $spec.Name -Action $action -Trigger $spec.Triggers `
-            -Principal $principal -Settings $settings -Force | Out-Null
+        Register-ScheduledTask -TaskName $spec.Name -InputObject $definition -Force | Out-Null
     }
 }
 if (-not $WhatIfPreference) {

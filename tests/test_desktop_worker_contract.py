@@ -36,15 +36,20 @@ def test_desktop_launcher_uses_stable_code_private_media_and_named_queue() -> No
     assert "-ExecutionTarget 'desktop'" in source
     assert "-PythonPath $pythonPath" in source
     assert "-RuntimePath $runtimePath" in source
+    assert "$null -ne $exitCode" in source
+    assert "$stderrItem.Length -eq 0" in source
 
 
 def test_desktop_tasks_are_interactive_logon_and_resume_only() -> None:
     source = read("install-desktop-worker.ps1")
 
     assert "-LogonType Interactive" in source
-    assert "MSFT_TaskLogonTrigger" in source
+    assert "New-ScheduledTaskTrigger -AtLogOn" in source
     assert "Microsoft-Windows-Power-Troubleshooter" in source
     assert "EventID=1" in source
+    assert "New-CimInstance -ClientOnly -CimClass $resumeEventClass" in source
+    assert "New-ScheduledTask -Action $action -Trigger @($logonTrigger, $resumeTrigger)" in source
+    assert "Register-ScheduledTask -TaskName $spec.Name -InputObject $definition" in source
     assert "-MultipleInstances IgnoreNew" in source
     assert "AutoAdminLogon" not in source
     assert "Password" not in source
