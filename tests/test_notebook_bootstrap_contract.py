@@ -254,3 +254,7 @@ def test_qsv_benchmark_requires_speed_visual_audio_and_subtitle_parity() -> None
     assert "Get-DecodedAudioHash" in source
     assert "Get-NormalizedSubtitleHash" in source
     assert "Write-BenchmarkResult" in source
+    ssim_function = source[source.index("function Get-Ssim") : source.index("function Get-StreamContract")]
+    assert "$ErrorActionPreference = 'Continue'" in ssim_function
+    assert "$ssimExitCode = $LASTEXITCODE" in ssim_function
+    assert "finally { $ErrorActionPreference = $previousErrorActionPreference }" in ssim_function

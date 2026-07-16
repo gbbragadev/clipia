@@ -56,8 +56,17 @@ function Invoke-TimedEncode {
 function Get-Ssim {
     param([string]$Encoded, [string]$Label)
     $log = Join-Path $run "$Label-ssim.log"
-    & $ffmpeg -hide_banner -i $Encoded -i $source -lavfi ssim -f null NUL 2> $log
-    if ($LASTEXITCODE -ne 0) { throw "Falha no SSIM $Label." }
+    # FFmpeg writes the SSIM report to stderr even on success. Windows
+    # PowerShell remoting promotes native stderr to ErrorRecord; with the
+    # script-wide Stop preference that aborted a valid benchmark.
+    $previousErrorActionPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & $ffmpeg -hide_banner -i $Encoded -i $source -lavfi ssim -f null NUL 2> $log
+        $ssimExitCode = $LASTEXITCODE
+    }
+    finally { $ErrorActionPreference = $previousErrorActionPreference }
+    if ($ssimExitCode -ne 0) { throw "Falha no SSIM $Label." }
     $text = Get-Content -LiteralPath $log -Raw
     $match = [regex]::Match($text, 'All:([0-9.]+)')
     if (-not $match.Success) { throw "SSIM ausente para $Label." }
