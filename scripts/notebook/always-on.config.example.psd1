@@ -45,10 +45,14 @@
         TU_DATABASE_URL = 'postgresql+psycopg://traco:CHANGE_ME@127.0.0.1:5432/traco'
         TRACO_DATABASE_URL = 'postgresql://traco:CHANGE_ME@127.0.0.1:5432/traco'
         TRACO_WEB_DATABASE_URL = 'postgresql://traco:CHANGE_ME@127.0.0.1:5432/traco'
-        DB_PATH = 'C:\ProgramData\ClipiaAlwaysOn\data\status-page\status.db'
-        CONFIG_PATH = 'C:\Services\status-page\apps\api\config.yaml'
         EXECUTION_TARGET = 'notebook'
         RENDER_BACKEND_URL = 'http://127.0.0.1:8005'
+        DESKTOP_HEARTBEAT_KEY = 'clipia:workers:desktop'
+        DESKTOP_HEARTBEAT_TTL_SECONDS = '90'
+        DESKTOP_HEARTBEAT_POLL_SECONDS = '30'
+        DESKTOP_WAKE_TIMEOUT_SECONDS = '180'
+        DESKTOP_WOL_MAC = 'CHANGE_ME_DESKTOP_MAC'
+        DESKTOP_WOL_BROADCAST = '192.168.3.255'
         BACKUP_ROOT = 'C:\ProgramData\ClipiaAlwaysOn\backups'
         RESTORE_RESULT_PATH = 'C:\ProgramData\ClipiaAlwaysOn\restore-tests\latest.json'
         RCLONE_CRYPT_REMOTE = 'gdrive-crypt:always-on'
@@ -59,17 +63,25 @@
         FRONTEND_URL = 'https://clipia.example.com'
         BACKEND_URL = 'https://api.clipia.example.com'
         TRUSTED_HOSTS = 'clipia.example.com,api.clipia.example.com,127.0.0.1'
-        KINDLE_ALLOWED_CIDRS = '127.0.0.0/8,::1/128,192.168.3.0/24,100.64.0.0/10'
-        EVOLUTION_API_URL = 'http://127.0.0.1:8080'
-        EVOLUTION_INSTANCE = 'CHANGE_ME'
-        EVOLUTION_API_KEY = 'CHANGE_ME'
-        ALERT_WHATSAPP_NUMBER = '5545998296112'
     }
 
     TaskEnvironment = @{
         StatusPage = @{
             APP_PASSWORD = 'CHANGE_ME_STATUS_PASSWORD'
             JWT_SECRET = 'CHANGE_ME_DIFFERENT_STATUS_JWT_AT_LEAST_32_CHARS'
+            PORT = '8000'
+            DB_PATH = 'C:\ProgramData\ClipiaAlwaysOn\data\status-page\status.db'
+            CONFIG_PATH = 'C:\Services\status-page\apps\api\config.yaml'
+            WEB_ORIGIN = 'https://status.example.com'
+            CLIPIA_ORIGIN = 'http://127.0.0.1:8005'
+            TRACO_LANDING_ORIGIN = 'http://127.0.0.1:3011'
+            TRACO_APP_ORIGIN = 'http://127.0.0.1:3010'
+            OPS_COMPANION_ORIGIN = 'http://127.0.0.1:8090'
+            KINDLE_ALLOWED_CIDRS = '127.0.0.0/8,::1/128,192.168.3.0/24,100.64.0.0/10'
+            EVOLUTION_API_URL = 'http://127.0.0.1:8080'
+            EVOLUTION_INSTANCE = ''
+            EVOLUTION_API_KEY = ''
+            WHATSAPP_TO = '5545998296112'
         }
     }
 
@@ -92,7 +104,7 @@
             @{ Name = 'traco'; Url = 'https://traco.example.com/' },
             @{ Name = 'status'; Url = 'https://status.example.com/api/health' }
         )
-        FallbackSmokeScript = 'C:\ProgramData\ClipiaAlwaysOn\private\render-fallback-smoke.ps1'
+        FallbackSmokeScript = 'C:\Services\clipia\scripts\notebook\render-fallback-smoke.ps1'
         RenderCredentialPath = 'C:\ProgramData\ClipiaAlwaysOn\secrets\render-smoke.json'
     }
 }

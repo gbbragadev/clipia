@@ -97,7 +97,7 @@ if ($AllowRenderTest) {
     $renderScript = [string](Get-RequiredConfigValue -Config $smoke -Name 'FallbackSmokeScript')
     $credentialPath = [string](Get-RequiredConfigValue -Config $smoke -Name 'RenderCredentialPath')
     if ($PSCmdlet.ShouldProcess('Clipia WoL timeout e fallback CPU', 'Executar cadeia que pode consumir credito de teste')) {
-        & $renderScript -CredentialPath $credentialPath -ExpectedInitialTarget desktop `
+        & $renderScript -CredentialPath $credentialPath -SecretsPath $resolvedSecrets -ExpectedInitialTarget desktop `
             -ExpectedFallbackTarget notebook -RequireWolTimeout -SmallFixture
         Add-Result 'render-wol-fallback' ($LASTEXITCODE -eq 0) $(if ($LASTEXITCODE -eq 0) { 'ok' } else { 'failed' })
     }

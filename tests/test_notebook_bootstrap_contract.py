@@ -50,6 +50,8 @@ def test_bootstrap_is_per_user_noninteractive_and_ac_only() -> None:
     assert "(OI)(CI)(M)" in source
     assert "*S-1-5-32-544:(OI)(CI)(F)" in source
     assert "Add-DenyInteractiveLogonRights" in source
+    assert "Remove-DenyInteractiveLogonRights" in source
+    assert "finally" in source
     assert "SeDenyInteractiveLogonRight" in read("common.ps1")
     assert "SeDenyRemoteInteractiveLogonRight" in read("common.ps1")
 
@@ -90,6 +92,12 @@ def test_private_runtime_paths_are_explicit_and_outside_repositories() -> None:
     assert "-PythonPath $python" in service_runner
     assert "TRACO_WEB_DATABASE_URL" in service_runner
     assert "TaskEnvironment" in service_runner
+    assert "Set-ClipiaEnvironment" in service_runner
+    assert "RESTORE_POSTGRES_ADMIN_URL" in service_runner
+    assert "Set-ConfiguredEnvironment -All" not in service_runner
+    assert "StatusPage.APP_PASSWORD" in service_runner
+    assert "StatusPage.JWT_SECRET" in service_runner
+    assert "foreach ($entry in $config.Environment.GetEnumerator())" not in service_runner
     assert "-Mode StartRestore" in service_runner and "-Mode StopRestore" in service_runner
 
     for script in ("_run-backend.ps1", "_run-worker.ps1", "_run-frontend.ps1"):
@@ -143,6 +151,12 @@ def test_smoke_is_read_only_by_default_and_public_kindle_is_negative() -> None:
     assert "ExpectedStatus 503" in source and "ExpectedBodyValue 'unhealthy'" in source
     assert "RequireWolTimeout" in source
     assert "LastRunTime -ge $lastBoot" in source
+    fallback = read("render-fallback-smoke.ps1")
+    assert "SecretsPath" in fallback
+    assert "route_decided_at" in fallback
+    assert "attempt_count" in fallback
+    assert "RequireWolTimeout" in fallback
+    assert "debited" in fallback
 
 
 def test_scripts_do_not_contain_secret_values_or_public_database_routes() -> None:
@@ -161,4 +175,7 @@ def test_qsv_benchmark_requires_speed_visual_audio_and_subtitle_parity() -> None
     source = read("benchmark-qsv.ps1")
     for expected in ("libx264", "h264_qsv", "0.30", "SSIM", "audio", "subtitle"):
         assert expected in source
-    assert "$speedGain -ge 0.30 -and $streamsMatch -and $visualMatch" in source
+    assert "$speedGain -ge 0.30 -and $streamsMatch -and $visualMatch -and $audioMatch -and $subtitleMatch" in source
+    assert "Get-DecodedAudioHash" in source
+    assert "Get-NormalizedSubtitleHash" in source
+    assert "Write-BenchmarkResult" in source

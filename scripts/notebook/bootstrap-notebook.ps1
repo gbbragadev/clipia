@@ -64,9 +64,13 @@ if (-not $existingAccount -and $PSCmdlet.ShouldProcess($serviceAccount, 'Criar c
     Write-StructuredLog -Path $logPath -Event 'service-account' -Outcome 'created' -Data @{ account = $serviceAccount }
 }
 $servicePrincipal = "$env:COMPUTERNAME\$serviceAccount"
-if ($PSCmdlet.ShouldProcess($servicePrincipal, 'Negar login local e RDP para a conta de servico')) {
-    Add-DenyInteractiveLogonRights -AccountName $servicePrincipal
-}
+$accountWasExisting = $null -ne $existingAccount
+try {
+    # Start-Process -Credential uses an interactive logon token. Existing hardened
+    # accounts therefore need the deny rights removed only for this bootstrap window.
+    if ($accountWasExisting -and $PSCmdlet.ShouldProcess($servicePrincipal, 'Remover temporariamente bloqueio de login durante o bootstrap')) {
+        Remove-DenyInteractiveLogonRights -AccountName $servicePrincipal
+    }
 
 foreach ($repository in @($clipiaRoot, $tracoRoot, $statusRoot)) {
     if (-not $WhatIfPreference -and -not (Test-Path -LiteralPath $repository -PathType Container)) {
@@ -194,6 +198,15 @@ $tailscale = Get-Service -Name 'Tailscale' -ErrorAction SilentlyContinue
 if ($tailscale -and $PSCmdlet.ShouldProcess('Tailscale', 'Configurar inicio automatico e iniciar')) {
     Set-Service -Name 'Tailscale' -StartupType Automatic
     if ($tailscale.Status -ne 'Running') { Start-Service -Name 'Tailscale' }
+}
+
+} finally {
+    # A conta nunca fica interativa depois de sucesso ou falha. Em -WhatIf,
+    # ShouldProcess mantem as duas alteracoes apenas como simulacao.
+    if ((Get-LocalUser -Name $serviceAccount -ErrorAction SilentlyContinue) -and
+        $PSCmdlet.ShouldProcess($servicePrincipal, 'Negar login local e RDP para a conta de servico')) {
+        Add-DenyInteractiveLogonRights -AccountName $servicePrincipal
+    }
 }
 
 Write-StructuredLog -Path $logPath -Event 'bootstrap' -Outcome 'complete' -Data @{

@@ -16,6 +16,10 @@ $mediaRoot = [string](Get-RequiredConfigValue -Config $config -Name 'MediaRoot')
 $shareAccount = [string](Get-RequiredConfigValue -Config $config -Name 'MediaShareAccount')
 $sharePassword = Assert-NotPlaceholder -Value ([string](Get-RequiredConfigValue -Config $config -Name 'MediaSharePassword')) -Name 'MediaSharePassword'
 $sharePrincipal = "$env:COMPUTERNAME\$shareAccount"
+$logPath = Join-Path (Split-Path -Parent $runtimeDataRoot) 'logs\storage-share.jsonl'
+Write-StructuredLog -Path $logPath -Event 'storage-share' -Outcome 'started' -Data @{
+    share = $ShareName; what_if = [bool]$WhatIfPreference
+}
 
 function Assert-MediaPath {
     param([string]$Path, [string]$DataRoot)
@@ -85,4 +89,7 @@ if ($firewall -and $PSCmdlet.ShouldProcess($FirewallRuleName, 'Recriar escopo ex
 if (-not $firewall -and $PSCmdlet.ShouldProcess($FirewallRuleName, 'Permitir TCP 445 somente via Tailscale')) {
     New-NetFirewallRule -DisplayName $FirewallRuleName -Direction Inbound -Action Allow `
         -Protocol TCP -LocalPort 445 -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
+}
+Write-StructuredLog -Path $logPath -Event 'storage-share' -Outcome 'complete' -Data @{
+    share = $ShareName; what_if = [bool]$WhatIfPreference
 }

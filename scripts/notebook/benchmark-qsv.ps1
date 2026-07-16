@@ -10,11 +10,22 @@ $ffprobe = (Get-Command ffprobe.exe -ErrorAction Stop).Source
 $run = Join-Path $OutputRoot (Get-Date -Format 'yyyyMMddTHHmmss')
 if (-not $PSCmdlet.ShouldProcess($run, 'Executar benchmark libx264 versus h264_qsv')) { return }
 New-Item -ItemType Directory -Path $run -Force | Out-Null
+$resultPath = Join-Path $run 'result.json'
+
+function Write-BenchmarkResult {
+    param([Parameter(Mandatory = $true)][System.Collections.IDictionary]$Result)
+    if (-not $Result.Contains('checked_at')) {
+        $Result.checked_at = (Get-Date).ToUniversalTime().ToString('o')
+    }
+    [IO.File]::WriteAllText($resultPath, ($Result | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
+    $Result | ConvertTo-Json -Depth 6
+}
 
 $encoders = (& $ffmpeg -hide_banner -encoders 2>&1) -join "`n"
 if ($encoders -notmatch '\bh264_qsv\b') {
-    [ordered]@{ status = 'complete'; qsv_enabled = $false; reason = 'encoder_unavailable' } |
-        ConvertTo-Json -Compress
+    Write-BenchmarkResult -Result ([ordered]@{
+        status = 'complete'; qsv_enabled = $false; reason = 'encoder_unavailable'
+    })
     exit 0
 }
 
@@ -67,19 +78,53 @@ function Get-StreamContract {
     }
 }
 
+function Get-DecodedAudioHash {
+    param([string]$Path, [string]$Label)
+    $pcm = Join-Path $run "$Label-audio.pcm"
+    & $ffmpeg -hide_banner -loglevel error -y -i $Path -map '0:a:0' `
+        -ac 1 -ar 48000 -c:a pcm_s16le -f s16le $pcm
+    if ($LASTEXITCODE -ne 0) { throw "Falha ao decodificar audio $Label." }
+    return (Get-FileHash -LiteralPath $pcm -Algorithm SHA256).Hash
+}
+
+function Get-NormalizedSubtitleHash {
+    param([string]$Path, [string]$Label)
+    $srt = Join-Path $run "$Label-subtitle.srt"
+    & $ffmpeg -hide_banner -loglevel error -y -i $Path -map '0:s:0' -c:s srt -f srt $srt
+    if ($LASTEXITCODE -ne 0) { throw "Falha ao extrair legenda $Label." }
+    $normalized = (Get-Content -LiteralPath $srt -Raw).Replace("`r`n", "`n").Trim()
+    $bytes = [Text.Encoding]::UTF8.GetBytes($normalized)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '') }
+    finally { $sha.Dispose() }
+}
+
 $x264Seconds = Invoke-TimedEncode -Encoder 'libx264' -Options @('-preset', 'medium', '-crf', '20') -Output $x264
-$qsvSeconds = Invoke-TimedEncode -Encoder 'h264_qsv' -Options @('-global_quality', '20', '-look_ahead', '0') -Output $qsv
+try {
+    $qsvSeconds = Invoke-TimedEncode -Encoder 'h264_qsv' -Options @('-global_quality', '20', '-look_ahead', '0') -Output $qsv
+} catch {
+    Write-BenchmarkResult -Result ([ordered]@{
+        status = 'complete'; qsv_enabled = $false; reason = 'encoder_failed'
+    })
+    exit 0
+}
 $x264Ssim = Get-Ssim -Encoded $x264 -Label 'libx264'
 $qsvSsim = Get-Ssim -Encoded $qsv -Label 'qsv'
 $x264Contract = Get-StreamContract -Path $x264
 $qsvContract = Get-StreamContract -Path $qsv
+$x264AudioHash = Get-DecodedAudioHash -Path $x264 -Label 'libx264'
+$qsvAudioHash = Get-DecodedAudioHash -Path $qsv -Label 'qsv'
+$x264SubtitleHash = Get-NormalizedSubtitleHash -Path $x264 -Label 'libx264'
+$qsvSubtitleHash = Get-NormalizedSubtitleHash -Path $qsv -Label 'qsv'
 $speedGain = if ($x264Seconds -gt 0) { 1.0 - ($qsvSeconds / $x264Seconds) } else { 0.0 }
 $streamsMatch = $x264Contract.video -eq 1 -and $qsvContract.video -eq 1 -and `
     $x264Contract.audio -eq 1 -and $qsvContract.audio -eq 1 -and `
     $x264Contract.subtitle -eq 1 -and $qsvContract.subtitle -eq 1 -and `
     [math]::Abs($x264Contract.duration - $qsvContract.duration) -le 0.25
 $visualMatch = $qsvSsim -ge ($x264Ssim - 0.01)
-$enabled = $speedGain -ge 0.30 -and $streamsMatch -and $visualMatch
+$audioMatch = $x264AudioHash -eq $qsvAudioHash
+$subtitleMatch = $x264SubtitleHash -eq $qsvSubtitleHash
+$enabled = $speedGain -ge 0.30 -and $streamsMatch -and $visualMatch -and $audioMatch -and $subtitleMatch
 
 $result = [ordered]@{
     status = 'complete'
@@ -90,7 +135,8 @@ $result = [ordered]@{
     ssim = @{ libx264 = $x264Ssim; h264_qsv = $qsvSsim }
     streams_match = $streamsMatch
     visual_match = $visualMatch
+    audio_content_match = $audioMatch
+    subtitle_content_and_timing_match = $subtitleMatch
     checked_at = (Get-Date).ToUniversalTime().ToString('o')
 }
-[IO.File]::WriteAllText((Join-Path $run 'result.json'), ($result | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
-$result | ConvertTo-Json -Depth 5
+Write-BenchmarkResult -Result $result

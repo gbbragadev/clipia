@@ -27,6 +27,10 @@ if ($tunnelId -notmatch '^[A-Za-z0-9-]+$') { throw 'CloudflareTunnelId invalido.
 $privateCredential = Assert-SecretsOutsideRepository -SecretsPath $privateCredential -RepositoryRoots @($repositoryRoot)
 $credentialTarget = Join-Path $RuntimeRoot (Split-Path -Leaf $privateCredential)
 $configPath = Assert-PathWithin -Path $configPath -Root $RuntimeRoot -Label 'CloudflareConfigPath'
+$logPath = Join-Path (Split-Path -Parent $RuntimeRoot) 'logs\cloudflare.jsonl'
+Write-StructuredLog -Path $logPath -Event 'cloudflare-config' -Outcome 'started' -Data @{
+    tunnel = $tunnelId; what_if = [bool]$WhatIfPreference
+}
 
 if ($PSCmdlet.ShouldProcess($credentialTarget, 'Copiar credencial de tunnel para runtime privado')) {
     New-Item -ItemType Directory -Path $RuntimeRoot -Force | Out-Null
@@ -77,4 +81,7 @@ if ($PSCmdlet.ShouldProcess($configPath, 'Gravar ingress notebook com Kindle pri
     New-Item -ItemType Directory -Path (Split-Path -Parent $configPath) -Force | Out-Null
     [IO.File]::WriteAllText($configPath, $yaml, [Text.UTF8Encoding]::new($false))
     Set-PrivateFileAcl -Path $configPath -ServicePrincipal $servicePrincipal
+}
+Write-StructuredLog -Path $logPath -Event 'cloudflare-config' -Outcome 'complete' -Data @{
+    tunnel = $tunnelId; what_if = [bool]$WhatIfPreference
 }

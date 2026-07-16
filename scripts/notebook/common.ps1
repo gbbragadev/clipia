@@ -47,8 +47,7 @@ function Assert-NotPlaceholder {
     return $Value
 }
 
-function Add-DenyInteractiveLogonRights {
-    param([Parameter(Mandatory = $true)][string]$AccountName)
+function Initialize-AlwaysOnLsaRights {
     if (-not ('AlwaysOnLsaRights' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
@@ -81,11 +80,22 @@ public static class AlwaysOnLsaRights {
     private static extern UInt32 LsaAddAccountRights(IntPtr policyHandle, byte[] accountSid,
         LSA_UNICODE_STRING[] userRights, UInt32 countOfRights);
     [DllImport("advapi32.dll")]
+    private static extern UInt32 LsaRemoveAccountRights(IntPtr policyHandle, byte[] accountSid,
+        bool allRights, LSA_UNICODE_STRING[] userRights, UInt32 countOfRights);
+    [DllImport("advapi32.dll")]
     private static extern UInt32 LsaNtStatusToWinError(UInt32 status);
     [DllImport("advapi32.dll")]
     private static extern UInt32 LsaClose(IntPtr policyHandle);
 
     public static void Add(string sidValue, string[] rights) {
+        Change(sidValue, rights, false);
+    }
+
+    public static void Remove(string sidValue, string[] rights) {
+        Change(sidValue, rights, true);
+    }
+
+    private static void Change(string sidValue, string[] rights, bool remove) {
         var sid = new SecurityIdentifier(sidValue);
         var sidBytes = new byte[sid.BinaryLength];
         sid.GetBinaryForm(sidBytes, 0);
@@ -101,8 +111,11 @@ public static class AlwaysOnLsaRights {
                 values[i].Length = (UInt16)(rights[i].Length * 2);
                 values[i].MaximumLength = (UInt16)((rights[i].Length + 1) * 2);
             }
-            status = LsaAddAccountRights(handle, sidBytes, values, (UInt32)values.Length);
-            if (status != 0) throw new Win32Exception((int)LsaNtStatusToWinError(status));
+            status = remove
+                ? LsaRemoveAccountRights(handle, sidBytes, false, values, (UInt32)values.Length)
+                : LsaAddAccountRights(handle, sidBytes, values, (UInt32)values.Length);
+            UInt32 winError = LsaNtStatusToWinError(status);
+            if (status != 0 && !(remove && winError == 2)) throw new Win32Exception((int)winError);
         } finally {
             foreach (var value in values) if (value.Buffer != IntPtr.Zero) Marshal.FreeHGlobal(value.Buffer);
             LsaClose(handle);
@@ -111,10 +124,24 @@ public static class AlwaysOnLsaRights {
 }
 '@
     }
+}
+
+function Add-DenyInteractiveLogonRights {
+    param([Parameter(Mandatory = $true)][string]$AccountName)
+    Initialize-AlwaysOnLsaRights
     $sid = ([Security.Principal.NTAccount]$AccountName).Translate(
         [Security.Principal.SecurityIdentifier]
     ).Value
     [AlwaysOnLsaRights]::Add($sid, @('SeDenyInteractiveLogonRight', 'SeDenyRemoteInteractiveLogonRight'))
+}
+
+function Remove-DenyInteractiveLogonRights {
+    param([Parameter(Mandatory = $true)][string]$AccountName)
+    Initialize-AlwaysOnLsaRights
+    $sid = ([Security.Principal.NTAccount]$AccountName).Translate(
+        [Security.Principal.SecurityIdentifier]
+    ).Value
+    [AlwaysOnLsaRights]::Remove($sid, @('SeDenyInteractiveLogonRight', 'SeDenyRemoteInteractiveLogonRight'))
 }
 
 function Set-PrivateFileAcl {

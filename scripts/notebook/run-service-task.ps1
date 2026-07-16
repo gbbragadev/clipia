@@ -10,15 +10,50 @@ $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $resolvedSecrets = Assert-SecretsOutsideRepository -SecretsPath $SecretsPath -RepositoryRoots @($repo)
 $config = Import-PowerShellDataFile -LiteralPath $resolvedSecrets
-if ($config.Environment -is [hashtable]) {
-    foreach ($entry in $config.Environment.GetEnumerator()) {
-        Set-Item -Path "env:$($entry.Key)" -Value ([string]$entry.Value)
+
+function Set-EnvironmentMap {
+    param([hashtable]$Map, [string[]]$Keys)
+    if ($Map -isnot [hashtable]) { return }
+    $selected = if ($Keys) { $Keys } else { @($Map.Keys) }
+    foreach ($key in $selected) {
+        if ($Map.ContainsKey($key) -and $null -ne $Map[$key]) {
+            Set-Item -Path "env:$key" -Value ([string]$Map[$key])
+        }
     }
 }
-if ($config.TaskEnvironment -is [hashtable] -and $config.TaskEnvironment[$TaskName] -is [hashtable]) {
-    foreach ($entry in $config.TaskEnvironment[$TaskName].GetEnumerator()) {
-        Set-Item -Path "env:$($entry.Key)" -Value ([string]$entry.Value)
+
+function Set-ConfiguredEnvironment {
+    param([string[]]$Keys, [switch]$All)
+    if ($All) {
+        Set-EnvironmentMap -Map $config.Environment
+    } else {
+        Set-EnvironmentMap -Map $config.Environment -Keys $Keys
     }
+}
+
+function Set-TaskEnvironment {
+    if ($config.TaskEnvironment -is [hashtable] -and $config.TaskEnvironment[$TaskName] -is [hashtable]) {
+        Set-EnvironmentMap -Map $config.TaskEnvironment[$TaskName]
+    }
+}
+
+function Set-ClipiaEnvironment {
+    $nonClipiaKeys = @(
+        'CLIPIA_DATABASE_URL', 'TU_DATABASE_URL', 'TRACO_DATABASE_URL', 'TRACO_WEB_DATABASE_URL',
+        'DB_PATH', 'CONFIG_PATH', 'WEB_ORIGIN', 'CLIPIA_ORIGIN', 'TRACO_LANDING_ORIGIN',
+        'TRACO_APP_ORIGIN', 'OPS_COMPANION_ORIGIN', 'KINDLE_ALLOWED_CIDRS',
+        'EVOLUTION_API_URL', 'EVOLUTION_API_KEY', 'EVOLUTION_INSTANCE', 'WHATSAPP_TO',
+        'ALERT_WHATSAPP_NUMBER', 'BACKUP_ROOT', 'RESTORE_RESULT_PATH',
+        'RESTORE_POSTGRES_ADMIN_URL', 'DISK_RESERVE_BYTES', 'RCLONE_CRYPT_REMOTE'
+    )
+    $keys = @($config.Environment.Keys | Where-Object { $_ -notin $nonClipiaKeys })
+    Set-EnvironmentMap -Map $config.Environment -Keys $keys
+}
+
+function Get-CurrentEnvironmentValue {
+    param([Parameter(Mandatory = $true)][string]$Name)
+    $item = Get-Item -Path "env:$Name" -ErrorAction SilentlyContinue
+    return $(if ($item) { [string]$item.Value } else { '' })
 }
 $clipiaRoot = [string](Get-RequiredConfigValue -Config $config -Name 'ClipiaRoot')
 $tracoRoot = [string](Get-RequiredConfigValue -Config $config -Name 'TracoRoot')
@@ -30,23 +65,32 @@ switch ($TaskName) {
         & (Join-Path $PSScriptRoot 'run-data-services.ps1') -SecretsPath $resolvedSecrets -DistroName $distro
     }
     'Clipia-API' {
+        Set-ClipiaEnvironment
+        Set-TaskEnvironment
         foreach ($key in @('JWT_SECRET', 'CORS_ORIGINS', 'METRICS_TOKEN', 'FRONTEND_URL', 'BACKEND_URL', 'TRUSTED_HOSTS')) {
-            $item = Get-Item -Path "env:$key" -ErrorAction SilentlyContinue
-            $value = if ($item) { [string]$item.Value } else { '' }
+            $value = Get-CurrentEnvironmentValue -Name $key
             [void](Assert-NotPlaceholder -Value $value -Name $key)
         }
         & (Join-Path $clipiaRoot 'scripts\_run-backend.ps1') -Root $clipiaRoot
     }
     'Clipia-Control' {
+        Set-ClipiaEnvironment
+        Set-TaskEnvironment
         & (Join-Path $clipiaRoot 'scripts\_run-worker.ps1') -Queue control -ExecutionTarget notebook -Concurrency 1 -PriorityClass BelowNormal
     }
     'Clipia-RenderNotebook' {
+        Set-ClipiaEnvironment
+        Set-TaskEnvironment
         & (Join-Path $clipiaRoot 'scripts\run-notebook-worker.ps1')
     }
     'Clipia-Frontend' {
+        Set-ConfiguredEnvironment -Keys @('SERVICE_RUNTIME_DIR', 'NODE_ENV', 'PORT', 'HOSTNAME')
+        Set-TaskEnvironment
         & (Join-Path $clipiaRoot 'scripts\_run-frontend.ps1') -Root $clipiaRoot
     }
     'Traco-Stack' {
+        Set-ConfiguredEnvironment -Keys @('TU_DATABASE_URL', 'TRACO_DATABASE_URL', 'TRACO_WEB_DATABASE_URL')
+        Set-TaskEnvironment
         $dockerEnv = [string](Get-RequiredConfigValue -Config $config -Name 'DockerEnvPath')
         $env:DATABASE_URL = [string](Get-RequiredConfigValue -Config $config.Environment -Name 'TRACO_WEB_DATABASE_URL')
         while ($true) {
@@ -56,6 +100,13 @@ switch ($TaskName) {
         }
     }
     'StatusPage' {
+        Set-TaskEnvironment
+        $statusPassword = Get-CurrentEnvironmentValue -Name 'APP_PASSWORD'
+        $statusJwt = Get-CurrentEnvironmentValue -Name 'JWT_SECRET'
+        [void](Assert-NotPlaceholder -Value $statusPassword -Name 'StatusPage.APP_PASSWORD')
+        [void](Assert-NotPlaceholder -Value $statusJwt -Name 'StatusPage.JWT_SECRET')
+        if ($statusPassword.Length -lt 12) { throw 'StatusPage.APP_PASSWORD precisa ter no minimo 12 caracteres.' }
+        if ($statusJwt.Length -lt 32) { throw 'StatusPage.JWT_SECRET precisa ter no minimo 32 caracteres.' }
         $apiRoot = Join-Path $statusRoot 'apps\api'
         $exe = Join-Path $apiRoot 'status-page.exe'
         Set-Location $apiRoot
@@ -65,6 +116,11 @@ switch ($TaskName) {
         }
     }
     'Ops-Companion' {
+        Set-ConfiguredEnvironment -Keys @(
+            'REDIS_URL', 'BACKUP_ROOT', 'RESTORE_RESULT_PATH', 'STORAGE_DIR',
+            'DESKTOP_HEARTBEAT_KEY', 'DESKTOP_HEARTBEAT_TTL_SECONDS', 'DISK_RESERVE_BYTES'
+        )
+        Set-TaskEnvironment
         Set-Location $clipiaRoot
         & (Join-Path $clipiaRoot '.venv312\Scripts\python.exe') -m scripts.notebook.ops_companion
     }
@@ -74,10 +130,16 @@ switch ($TaskName) {
         & $cloudflared tunnel --config $cloudflareConfig run
     }
     'Archive' {
+        Set-ConfiguredEnvironment -Keys @('DATABASE_URL', 'RCLONE_CRYPT_REMOTE', 'RCLONE_CONFIG', 'STORAGE_DIR')
+        Set-TaskEnvironment
         $python = Join-Path $clipiaRoot '.venv312\Scripts\python.exe'
         & (Join-Path $clipiaRoot 'scripts\archive-completed-jobs.ps1') -PythonPath $python
     }
     'Backup' {
+        Set-ConfiguredEnvironment -Keys @(
+            'CLIPIA_DATABASE_URL', 'TRACO_DATABASE_URL', 'RCLONE_CRYPT_REMOTE', 'RCLONE_CONFIG'
+        )
+        Set-TaskEnvironment
         $statusDatabase = [string](Get-RequiredConfigValue -Config $config -Name 'StatusDatabasePath')
         $sampleProject = [string](Get-RequiredConfigValue -Config $config -Name 'SampleProjectPath')
         $backupRoot = [string](Get-RequiredConfigValue -Config $config -Name 'BackupRoot')
@@ -85,6 +147,8 @@ switch ($TaskName) {
             -StatusDatabasePath $statusDatabase -SampleProjectPath $sampleProject -BackupRoot $backupRoot
     }
     'RestoreDrill' {
+        Set-ConfiguredEnvironment -Keys @('RESTORE_POSTGRES_ADMIN_URL')
+        Set-TaskEnvironment
         $backupRoot = [string](Get-RequiredConfigValue -Config $config -Name 'BackupRoot')
         $restoreResult = [string](Get-RequiredConfigValue -Config $config -Name 'RestoreResultPath')
         $latest = Get-ChildItem -LiteralPath $backupRoot -Directory |

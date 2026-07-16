@@ -10,6 +10,11 @@ if (-not (Test-Administrator)) { throw 'Execute este script em um PowerShell ele
 $repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $resolvedSecrets = Assert-SecretsOutsideRepository -SecretsPath $SecretsPath -RepositoryRoots @($repositoryRoot)
 $config = Import-PowerShellDataFile -LiteralPath $resolvedSecrets
+$runtimeRoot = Split-Path -Parent ([string](Get-RequiredConfigValue -Config $config -Name 'RuntimeDataRoot'))
+$logPath = Join-Path $runtimeRoot 'logs\startup-tasks.jsonl'
+Write-StructuredLog -Path $logPath -Event 'startup-tasks' -Outcome 'started' -Data @{
+    task_prefix = $TaskPrefix; what_if = [bool]$WhatIfPreference
+}
 $serviceAccount = [string](Get-RequiredConfigValue -Config $config -Name 'ServiceAccount')
 $servicePassword = Assert-NotPlaceholder -Value ([string](Get-RequiredConfigValue -Config $config -Name 'ServiceAccountPassword')) -Name 'ServiceAccountPassword'
 $principalName = "$env:COMPUTERNAME\$serviceAccount"
@@ -68,4 +73,7 @@ $tailscalePrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType Ser
 $tailscaleTask = New-ScheduledTask -Action $tailscaleAction -Trigger $startup -Settings $settings -Principal $tailscalePrincipal
 if ($PSCmdlet.ShouldProcess("$TaskPrefix-Tailscale", 'Registrar recuperacao do servico Tailscale')) {
     Register-ScheduledTask -TaskName "$TaskPrefix-Tailscale" -InputObject $tailscaleTask -Force | Out-Null
+}
+Write-StructuredLog -Path $logPath -Event 'startup-tasks' -Outcome 'complete' -Data @{
+    task_prefix = $TaskPrefix; what_if = [bool]$WhatIfPreference
 }

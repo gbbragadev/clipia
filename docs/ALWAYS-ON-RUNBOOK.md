@@ -1,50 +1,74 @@
 # Notebook always-on runbook
 
-This runbook installs Clipia, Traço Urbano and the status page on a Windows
-notebook without automatic login. Windows remains interactive while the
-service account owns the WSL2 distribution and scheduled tasks.
+Este runbook instala Clipia, Traco Urbano e o painel de status em um notebook
+Windows sem login automatico. O Windows continua utilizavel; a conta exclusiva
+de servicos possui a distribuicao WSL2 e as tarefas agendadas.
 
-## Runtime boundaries
+## Fronteiras do runtime
 
-- Repositories: `C:\Services\clipia`, `C:\Services\traco-urbano` and
+- Fontes: `C:\Services\clipia`, `C:\Services\traco-urbano` e
   `C:\Services\status-page`.
-- Private configuration: `C:\ProgramData\ClipiaAlwaysOn\secrets`.
-- Active media: `C:\ProgramData\ClipiaAlwaysOn\data\media`.
-- Local backups: `C:\ProgramData\ClipiaAlwaysOn\backups`.
-- Only active media is shared as `ClipiaMedia`; databases, Redis, backups,
-  source, logs and secrets are never shared.
-- PostgreSQL, Redis, APIs and the operations companion listen on loopback.
+- Configuracao privada: `C:\ProgramData\ClipiaAlwaysOn\secrets`.
+- Midia ativa: `C:\ProgramData\ClipiaAlwaysOn\data\media`.
+- Backups locais: `C:\ProgramData\ClipiaAlwaysOn\backups`.
+- Logs JSONL: `C:\ProgramData\ClipiaAlwaysOn\logs`.
+- Somente a midia ativa e compartilhada como `ClipiaMedia`. Bancos, Redis,
+  backups, fontes, logs e segredos nunca entram no SMB.
+- PostgreSQL, Redis, APIs internas e o companion operacional ficam em loopback.
 
-The desktop worker must map `\\guileh\ClipiaMedia` with the dedicated SMB
-account and set its `STORAGE_DIR` to that mapped path. The notebook uses the
-local active-media path. Both workers therefore address the same job files
-without sharing the repository.
+O desktop mapeia `\\100.102.129.33\ClipiaMedia` pelo Tailscale com a conta SMB
+dedicada. O worker do desktop aponta `STORAGE_DIR` para esse caminho; o notebook
+usa o caminho local equivalente.
 
-## Private files
+## Pre-requisitos do Windows
 
-Copy `scripts/notebook/always-on.config.example.psd1` to
-`C:\ProgramData\ClipiaAlwaysOn\secrets\always-on.psd1`, replace every
-`CHANGE_ME`, and restrict the ACL to Administrators, SYSTEM and the service
-account. Copy `scripts/notebook/docker.env.example` beside it as `docker.env`
-and replace the database passwords. Neither private file belongs in Git.
+Abra PowerShell elevado, instale WSL sem distribuicao interativa e valide as
+ferramentas usadas pelos scripts:
 
-The service account is denied local and Remote Desktop logon. To rotate its
-password, stop the `AlwaysOn-*` tasks, set a new random local-user password,
-update the private PSD1, and rerun `install-startup-tasks.ps1`; Task Scheduler
-stores the old batch-logon credential until every task is registered again.
-Keep an administrator account and the SSH key as the recovery path. To recover
-the service account, reset its password from that administrator account and
-repeat the same task-registration procedure; never enable automatic login.
+```powershell
+wsl.exe --install --no-distribution
+winget install --id Rclone.Rclone -e
+winget install --id Gyan.FFmpeg -e
+winget install --id SQLite.SQLite -e
+winget search --id PostgreSQL.PostgreSQL
+# Instale a versao PostgreSQL exibida pelo comando anterior; os client tools bastam.
 
-Configure the status page's ignored `apps/api/.env` from its `.env.example`.
-Its `config.yaml` already contains strict probes for Clipia, Traço, desktop,
-backup and disk. Configure `rclone crypt` outside the repositories and point
-`RCLONE_REMOTE` at that crypt remote; never point the archive job at the plain
-Drive remote.
+wsl.exe --status
+Get-Command pg_dump.exe, pg_restore.exe, createdb.exe, sqlite3.exe, rclone.exe, ffmpeg.exe
+```
 
-## Installation
+Se o WSL tiver sido habilitado agora, reinicie o Windows antes do bootstrap.
+Node, Python, Go, Git, cloudflared e as dependencias dos tres projetos precisam
+estar construidos nos caminhos operacionais antes de registrar as tarefas.
 
-Open an elevated PowerShell and run the entrypoints with `-WhatIf` first:
+## Arquivos privados
+
+Copie `scripts/notebook/always-on.config.example.psd1` para
+`C:\ProgramData\ClipiaAlwaysOn\secrets\always-on.psd1`, substitua todo
+`CHANGE_ME` e mantenha a ACL apenas para Administradores, SYSTEM e a conta de
+servico. Copie `scripts/notebook/docker.env.example` ao lado como `docker.env`
+e substitua as senhas dos bancos. Nenhum desses arquivos pertence ao Git.
+
+A conta de servico e impedida de fazer login local e RDP. O bootstrap remove
+esses direitos apenas durante operacoes que exigem `Start-Process -Credential`
+e os recoloca em `finally`. Para rotacionar a senha: pare `AlwaysOn-*`, altere a
+senha do usuario local, atualize o PSD1 e execute novamente
+`install-startup-tasks.ps1`. Nunca habilite login automatico.
+
+Configure o `rclone crypt` fora dos repositorios. O runtime usa
+`RCLONE_CRYPT_REMOTE`, por exemplo `gdrive-crypt:always-on`, nunca o remote puro:
+
+```powershell
+rclone config
+rclone lsd gdrive-crypt:always-on
+```
+
+Use `copy`/`copyto` versionado. Nao use `rclone sync` em arquivo ou backup.
+
+## Instalacao
+
+Execute cada entrypoint com `-WhatIf` e depois, apos revisar a saida, repita sem
+`-WhatIf` na mesma ordem:
 
 ```powershell
 $root = 'C:\Services\clipia'
@@ -55,43 +79,94 @@ $private = 'C:\ProgramData\ClipiaAlwaysOn\secrets\always-on.psd1'
 & "$root\scripts\notebook\install-startup-tasks.ps1" -SecretsPath $private -WhatIf
 ```
 
-After reviewing the output, repeat without `-WhatIf` in the same order. The
-bootstrap creates an exclusive Windows service account, imports WSL2 under
-that account, limits it to 6 GB and 4 CPUs, enables Docker Engine with systemd,
-and changes only AC power behavior. The task installer uses password logon so
-all services start at boot without an interactive session.
+O bootstrap limita WSL2 a 6 GB e 4 CPUs, instala Docker Engine com systemd e
+altera somente o comportamento de energia na tomada. As tarefas usam
+`TASK_LOGON_PASSWORD`, iniciam no boot e nao dependem de sessao interativa.
 
-## Verification and cutover
+## Smoke local e restauracao
 
-Run the read-only smoke first:
+Inicie as tarefas e rode primeiro o smoke sem consumo de credito:
 
 ```powershell
+Get-ScheduledTask -TaskName 'AlwaysOn-*' | Start-ScheduledTask
 & "$root\scripts\notebook\smoke-always-on.ps1" -SecretsPath $private
+
+# Backup imediato e restauracao mensal isolada em 127.0.0.1:5436.
+& "$root\scripts\notebook\run-service-task.ps1" -TaskName Backup -SecretsPath $private
+& "$root\scripts\notebook\run-service-task.ps1" -TaskName RestoreDrill -SecretsPath $private
+Get-Content 'C:\ProgramData\ClipiaAlwaysOn\restore-tests\latest.json'
 ```
 
-Then run it once with `-AllowRenderTest` using the dedicated smoke account.
-The cutover gate is complete only when Clipia login, a full Traço query, a
-small notebook render, internal and external alerts, public `/kindle` denial,
-150 GiB reserve, reboot without login and simultaneous use by another Windows
-account all pass.
+Depois desligue o desktop e rode uma vez com `-AllowRenderTest`. O arquivo
+privado `render-smoke.json` contem apenas `base_url`, `email`, `password` e,
+opcionalmente, `generation_payload`. O teste confirma espera do WoL, destino
+persistido `notebook`, uma unica publicacao/debito e conclusao do render curto.
 
-Do not remove the temporary LAN SSH firewall rule until Tailscale access is
-verified after a reboot. Do not switch the tunnel DNS until the local smoke is
-green. A failed upload, hash check or restore drill is a blocking failure and
-must leave local media intact.
+```powershell
+& "$root\scripts\notebook\smoke-always-on.ps1" -SecretsPath $private -AllowRenderTest
+```
 
-## Operations
+O gate de corte exige ainda login Clipia, consulta real do Traco, alertas
+interno/externo, `/kindle` publico em 404, reserva de 150 GiB, reboot sem login e
+uso simultaneo do Windows por outra conta.
 
-- Archive runs daily and only purges files recorded as remotely verified.
-- Backups run daily; restore drill runs every four weeks in an isolated path.
-- Keep three verified local backup versions and 14 daily, 8 weekly and 12
-  monthly remote versions.
-- The operations companion is private on `127.0.0.1:8090`.
-- `/kindle` is local only and refreshes every 60 seconds.
-- Before testing Iris Xe Quick Sync, render the same reference through
-  `libx264` and `h264_qsv`. Enable Quick Sync only if it is at least 30% faster
-  and video, audio and subtitles match the reference checks.
+## Ethernet, Tailscale e Wake-on-LAN
 
-Rollback is DNS/tunnel-first: restore the prior tunnel ingress, stop the
-`AlwaysOn-*` scheduled tasks, and keep all local data. Never use `rclone sync`
-or delete a local backup as part of rollback.
+Na troca do Wi-Fi para Ethernet, conecte o cabo sem remover o Wi-Fi primeiro,
+confirme que Tailscale continua conectado e so entao priorize/desative o Wi-Fi.
+Se a rede/sub-rede mudar, atualize `DESKTOP_WOL_BROADCAST` no PSD1 e registre de
+novo as tarefas. O IP Tailscale e estavel e deve ser usado no SMB e no SSH.
+
+No desktop, habilite Wake-on-LAN no firmware e no adaptador Ethernet (`Wake on
+Magic Packet` e permissao para acordar o computador), desabilite Inicializacao
+Rapida se ela impedir o WoL e valide com o desktop realmente desligado. A MAC
+configurada deve ser a da Ethernet, nao a do Wi-Fi.
+
+Recuperacao Tailscale:
+
+```powershell
+Get-Service Tailscale
+Get-ScheduledTask -TaskName 'AlwaysOn-Tailscale'
+tailscale.exe status
+tailscale.exe ping guileh
+# Somente se o servico estiver parado:
+Start-Service Tailscale
+```
+
+Nao remova a regra SSH temporaria da LAN ate SSH e SMB via Tailscale passarem
+apos um reboot. Acesso local esperado: `http://guileh:8000/kindle`; acesso SMB:
+`\\100.102.129.33\ClipiaMedia`.
+
+## Monitoramento externo e corte
+
+No UptimeRobot, crie monitores HTTPS de 60 segundos para:
+
+- `https://clipia.com.br/`
+- `https://tracourbano.ia.br/`
+- `https://status.gbbragadev.com/api/health`
+
+Esse monitor externo detecta queda de energia/internet que o painel local nao
+consegue observar. Antes de trocar DNS/tunnel, valide os origins locais e a
+configuracao gerada do cloudflared. O rollback e tunnel/DNS primeiro: restaure
+o ingress anterior, pare `AlwaysOn-*` e preserve todos os dados locais.
+
+## Operacao recorrente
+
+- Arquivo roda diariamente e so remove local apos upload, hash/tamanho e
+  manifesto verificados.
+- Backup roda diariamente; restore drill roda a cada quatro semanas em banco
+  isolado e descartavel.
+- Retencao: tres versoes verificadas locais; 14 diarias, 8 semanais e 12 mensais
+  remotas.
+- `/kindle` atualiza a cada 60 segundos e e bloqueado pelo tunnel publico.
+- Logs de bootstrap, tarefas, SMB e cloudflared ficam em JSONL sem segredos.
+
+Teste Iris Xe Quick Sync depois dos servicos basicos:
+
+```powershell
+& "$root\scripts\notebook\benchmark-qsv.ps1"
+```
+
+Habilite `h264_qsv` somente quando `result.json` marcar `qsv_enabled=true`: pelo
+menos 30% de ganho, SSIM dentro da tolerancia e audio/legendas decodificados
+identicos. Caso contrario, mantenha `libx264`.
