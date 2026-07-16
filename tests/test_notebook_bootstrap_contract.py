@@ -94,6 +94,7 @@ def test_private_runtime_paths_are_explicit_and_outside_repositories() -> None:
     assert "TaskEnvironment" in service_runner
     assert "Set-ClipiaEnvironment" in service_runner
     assert "RESTORE_POSTGRES_ADMIN_URL" in service_runner
+    assert "CLOUDFLARE_API_TOKEN" in service_runner
     assert "Set-ConfiguredEnvironment -All" not in service_runner
     assert "StatusPage.APP_PASSWORD" in service_runner
     assert "StatusPage.JWT_SECRET" in service_runner

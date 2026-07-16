@@ -44,7 +44,8 @@ function Set-ClipiaEnvironment {
         'TRACO_APP_ORIGIN', 'OPS_COMPANION_ORIGIN', 'KINDLE_ALLOWED_CIDRS',
         'EVOLUTION_API_URL', 'EVOLUTION_API_KEY', 'EVOLUTION_INSTANCE', 'WHATSAPP_TO',
         'ALERT_WHATSAPP_NUMBER', 'BACKUP_ROOT', 'RESTORE_RESULT_PATH',
-        'RESTORE_POSTGRES_ADMIN_URL', 'DISK_RESERVE_BYTES', 'RCLONE_CRYPT_REMOTE'
+        'RESTORE_POSTGRES_ADMIN_URL', 'DISK_RESERVE_BYTES', 'RCLONE_CRYPT_REMOTE',
+        'CLOUDFLARE_API_TOKEN'
     )
     $keys = @($config.Environment.Keys | Where-Object { $_ -notin $nonClipiaKeys })
     Set-EnvironmentMap -Map $config.Environment -Keys $keys
