@@ -38,6 +38,12 @@ def test_bootstrap_is_per_user_noninteractive_and_ac_only() -> None:
     assert "wsl.exe --import" in source
     assert "Register-ScheduledTask" in source and "-LogonType Password" in source
     assert "Start-Process" not in source
+    assert "bootstrap-runs" in source
+    assert "[IO.File]::Move" in source
+    assert "AlwaysOn-Bootstrap-*" in source
+    assert "New-ScheduledTaskTrigger -Once" not in source
+    assert "terminou sem resultado" in source
+    assert "permaneceu registrada depois do cleanup" in source
     assert "systemd=true" in source
     assert "docker-ce" in source and "docker-compose-plugin" in source
     assert "standby-timeout-ac" in source

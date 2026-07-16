@@ -38,11 +38,37 @@ function Invoke-AsServiceAccount {
     )
     $runId = [Guid]::NewGuid().ToString('N')
     $taskName = "AlwaysOn-Bootstrap-$runId"
-    $scriptPath = Join-Path $RuntimeRoot "service-run-$runId.ps1"
-    $stdout = Join-Path $RuntimeRoot "service-run-$runId.out"
-    $stderr = Join-Path $RuntimeRoot "service-run-$runId.err"
-    $resultPath = Join-Path $RuntimeRoot "service-run-$runId.json"
-    New-Item -ItemType Directory -Path $RuntimeRoot -Force | Out-Null
+    $runsRoot = Join-Path $serviceRuntime 'bootstrap-runs'
+    [void](Assert-PathWithin -Path $runsRoot -Root $RuntimeRoot -Label 'bootstrap runs root')
+    New-Item -ItemType Directory -Path $runsRoot -Force | Out-Null
+    & icacls.exe $runsRoot /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)(F)' `
+        '*S-1-5-32-544:(OI)(CI)(F)' "$($Credential.UserName):(OI)(CI)(M)" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Falha ao proteger o diretorio de IPC do bootstrap.' }
+
+    foreach ($orphan in @(Get-ScheduledTask -TaskName 'AlwaysOn-Bootstrap-*' -ErrorAction SilentlyContinue)) {
+        if ($orphan.State -eq 'Running') { Stop-ScheduledTask -TaskName $orphan.TaskName -ErrorAction Stop }
+        Unregister-ScheduledTask -TaskName $orphan.TaskName -Confirm:$false -ErrorAction Stop
+        if (Get-ScheduledTask -TaskName $orphan.TaskName -ErrorAction SilentlyContinue) {
+            throw "Nao foi possivel remover a tarefa orfa $($orphan.TaskName)."
+        }
+    }
+    foreach ($orphanRun in @(Get-ChildItem -LiteralPath $runsRoot -Directory -ErrorAction SilentlyContinue)) {
+        if ($orphanRun.Name -notmatch '^[0-9a-f]{32}$') { continue }
+        [void](Assert-PathWithin -Path $orphanRun.FullName -Root $runsRoot -Label 'orphan bootstrap run')
+        Remove-Item -LiteralPath $orphanRun.FullName -Recurse -Force -ErrorAction Stop
+    }
+
+    $runRoot = Join-Path $runsRoot $runId
+    [void](Assert-PathWithin -Path $runRoot -Root $runsRoot -Label 'bootstrap run')
+    New-Item -ItemType Directory -Path $runRoot | Out-Null
+    & icacls.exe $runRoot /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)(F)' `
+        '*S-1-5-32-544:(OI)(CI)(F)' "$($Credential.UserName):(OI)(CI)(M)" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Falha ao proteger a execucao temporaria do bootstrap.' }
+
+    $scriptPath = Join-Path $runRoot 'run.ps1'
+    $stdout = Join-Path $runRoot 'stdout.txt'
+    $stderr = Join-Path $runRoot 'stderr.txt'
+    $resultPath = Join-Path $runRoot 'result.json'
     $payload = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($ScriptText))
     $stdoutLiteral = ConvertTo-PowerShellLiteral $stdout
     $stderrLiteral = ConvertTo-PowerShellLiteral $stderr
@@ -52,6 +78,7 @@ function Invoke-AsServiceAccount {
 `$stdout = $stdoutLiteral
 `$stderr = $stderrLiteral
 `$resultPath = $resultLiteral
+`$resultTemporary = `$resultPath + '.tmp'
 try {
     `$scriptText = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('$payload'))
     `$script = [scriptblock]::Create(`$scriptText)
@@ -66,24 +93,34 @@ catch {
     [IO.File]::WriteAllText(`$stderr, `$_.Exception.ToString(), [Text.UTF8Encoding]::new(`$false))
     `$result = [ordered]@{ exit_code = 1 }
 }
-[IO.File]::WriteAllText(`$resultPath, (`$result | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new(`$false))
+[IO.File]::WriteAllText(`$resultTemporary, (`$result | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new(`$false))
+[IO.File]::Move(`$resultTemporary, `$resultPath)
 exit `$exitCode
 "@
     [IO.File]::WriteAllText($scriptPath, $wrapper, [Text.UTF8Encoding]::new($false))
     try {
         $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $scriptPath
         $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arguments
-        $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddHours(1)
         $principal = New-ScheduledTaskPrincipal -UserId $Credential.UserName -LogonType Password -RunLevel Limited
         $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds $TimeoutSeconds)
-        $definition = New-ScheduledTask -Action $action -Trigger $trigger -Principal $principal -Settings $settings
+        $definition = New-ScheduledTask -Action $action -Principal $principal -Settings $settings
         $taskPassword = $Credential.GetNetworkCredential().Password
         Register-ScheduledTask -TaskName $taskName -InputObject $definition -User $Credential.UserName `
             -Password $taskPassword -Force | Out-Null
-        Start-ScheduledTask -TaskName $taskName
-
+        $startedAt = Get-Date
+        Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
         $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+        $launchDeadline = (Get-Date).AddSeconds(15)
         while (-not (Test-Path -LiteralPath $resultPath) -and (Get-Date) -lt $deadline) {
+            $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            if (-not $task) { throw 'A tarefa temporaria desapareceu antes de publicar o resultado.' }
+            if ((Get-Date) -ge $launchDeadline -and $task.State -ne 'Running') {
+                $info = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction Stop
+                if ($info.LastRunTime -lt $startedAt.AddSeconds(-1)) {
+                    throw "A tarefa temporaria nao iniciou (result=$($info.LastTaskResult))."
+                }
+                throw "A tarefa temporaria terminou sem resultado (result=$($info.LastTaskResult))."
+            }
             Start-Sleep -Seconds 2
         }
         if (-not (Test-Path -LiteralPath $resultPath)) {
@@ -96,14 +133,40 @@ exit `$exitCode
             throw "Comando no contexto da conta de servico falhou (exit=$($result.exit_code)). $detail"
         }
         if (Test-Path -LiteralPath $stdout) {
-            return @(Get-Content -LiteralPath $stdout -ErrorAction SilentlyContinue)
+            return @(
+                Get-Content -LiteralPath $stdout -ErrorAction Stop |
+                    ForEach-Object { ([string]$_) -replace ([char]0), '' }
+            )
         }
     }
     finally {
-        $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-        if ($task -and $task.State -eq 'Running') { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue }
-        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $scriptPath, $stdout, $stderr, $resultPath -Force -ErrorAction SilentlyContinue
+        $cleanupErrors = @()
+        try {
+            $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            if ($task -and $task.State -eq 'Running') {
+                Stop-ScheduledTask -TaskName $taskName -ErrorAction Stop
+                $stopDeadline = (Get-Date).AddSeconds(10)
+                do {
+                    Start-Sleep -Milliseconds 250
+                    $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+                } while ($task -and $task.State -eq 'Running' -and (Get-Date) -lt $stopDeadline)
+                if ($task -and $task.State -eq 'Running') { throw 'A tarefa temporaria nao parou durante o cleanup.' }
+            }
+            if ($task) { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop }
+            if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
+                throw 'A tarefa temporaria permaneceu registrada depois do cleanup.'
+            }
+        }
+        catch { $cleanupErrors += $_.Exception.Message }
+        try {
+            if (Test-Path -LiteralPath $runRoot) {
+                [void](Assert-PathWithin -Path $runRoot -Root $runsRoot -Label 'bootstrap cleanup')
+                Remove-Item -LiteralPath $runRoot -Recurse -Force -ErrorAction Stop
+            }
+            if (Test-Path -LiteralPath $runRoot) { throw 'O diretorio temporario permaneceu depois do cleanup.' }
+        }
+        catch { $cleanupErrors += $_.Exception.Message }
+        if ($cleanupErrors.Count -gt 0) { throw "Cleanup do bootstrap falhou: $($cleanupErrors -join ' | ')" }
     }
 }
 
