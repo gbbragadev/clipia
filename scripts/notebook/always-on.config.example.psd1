@@ -60,7 +60,7 @@
         DESKTOP_WOL_BROADCAST = '192.168.3.255'
         BACKUP_ROOT = 'C:\ProgramData\ClipiaAlwaysOn\backups'
         RESTORE_RESULT_PATH = 'C:\ProgramData\ClipiaAlwaysOn\restore-tests\latest.json'
-        RCLONE_CRYPT_REMOTE = 'gdrive-crypt:always-on'
+        CLIPIA_RCLONE_CRYPT_REMOTE = 'gdrive-crypt:always-on'
         RCLONE_CONFIG = 'C:\ProgramData\ClipiaAlwaysOn\secrets\rclone.conf'
         RCLONE_EXE = 'C:\ProgramData\ClipiaAlwaysOn\tools\rclone.exe'
         RESTORE_POSTGRES_ADMIN_URL = 'postgresql://restore:CHANGE_ME@127.0.0.1:5436/postgres'

@@ -36,7 +36,7 @@ if ($isDryRun) {
     exit 0
 }
 
-$cryptRemote = $env:RCLONE_CRYPT_REMOTE
+$cryptRemote = $env:CLIPIA_RCLONE_CRYPT_REMOTE
 $rcloneExe = if (-not [string]::IsNullOrWhiteSpace($env:RCLONE_EXE)) {
     $env:RCLONE_EXE
 }
@@ -46,7 +46,7 @@ else {
 $clipiaDatabaseUrl = $env:CLIPIA_DATABASE_URL
 $tracoDatabaseUrl = $env:TRACO_DATABASE_URL
 if ([string]::IsNullOrWhiteSpace($cryptRemote) -or -not $cryptRemote.Contains(":")) {
-    throw "RCLONE_CRYPT_REMOTE must name a configured rclone crypt remote"
+    throw "CLIPIA_RCLONE_CRYPT_REMOTE must name a configured rclone crypt remote"
 }
 if ([string]::IsNullOrWhiteSpace($clipiaDatabaseUrl)) {
     throw "CLIPIA_DATABASE_URL is required in the process environment"

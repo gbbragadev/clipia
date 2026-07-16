@@ -99,9 +99,9 @@ async def run_completed_job_archives(
     skip_purge: bool,
     storage_root: Path | None = None,
 ) -> dict[str, object]:
-    crypt_remote = os.environ.get("RCLONE_CRYPT_REMOTE", "")
+    crypt_remote = os.environ.get("CLIPIA_RCLONE_CRYPT_REMOTE", "")
     if not crypt_remote:
-        raise RuntimeError("RCLONE_CRYPT_REMOTE is required")
+        raise RuntimeError("CLIPIA_RCLONE_CRYPT_REMOTE is required")
     effective_storage_root = storage_root or Path(settings.STORAGE_DIR)
     filesystem = RootedArchiveFileSystem(effective_storage_root)
     uploader = RcloneCryptUploader(

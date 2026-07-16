@@ -28,8 +28,8 @@ if ($isDryRun) {
     } | ConvertTo-Json -Compress
     exit 0
 }
-if ([string]::IsNullOrWhiteSpace($env:RCLONE_CRYPT_REMOTE) -or -not $env:RCLONE_CRYPT_REMOTE.Contains(":")) {
-    throw "RCLONE_CRYPT_REMOTE must name a configured rclone crypt remote"
+if ([string]::IsNullOrWhiteSpace($env:CLIPIA_RCLONE_CRYPT_REMOTE) -or -not $env:CLIPIA_RCLONE_CRYPT_REMOTE.Contains(":")) {
+    throw "CLIPIA_RCLONE_CRYPT_REMOTE must name a configured rclone crypt remote"
 }
 if (-not (Test-Path -LiteralPath $StorageRoot -PathType Container)) {
     throw "Clipia storage root does not exist: $StorageRoot"

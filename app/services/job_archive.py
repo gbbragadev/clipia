@@ -297,7 +297,7 @@ class RcloneCryptUploader:
         runner: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
     ) -> None:
         if not crypt_remote or ":" not in crypt_remote:
-            raise ValueError("RCLONE_CRYPT_REMOTE must name a configured crypt remote")
+            raise ValueError("CLIPIA_RCLONE_CRYPT_REMOTE must name a configured crypt remote")
         self._filesystem = filesystem
         self._crypt_remote = crypt_remote.rstrip("/")
         self._executable = executable

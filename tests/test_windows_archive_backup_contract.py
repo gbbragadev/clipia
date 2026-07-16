@@ -25,7 +25,7 @@ def test_archive_uses_only_versioned_rclone_copy_to_crypt_remote_with_reserve_an
     source = script("archive-completed-jobs.ps1")
     adapter_source = (REPO_ROOT / "app" / "services" / "job_archive.py").read_text(encoding="utf-8")
 
-    assert "RCLONE_CRYPT_REMOTE" in source
+    assert "CLIPIA_RCLONE_CRYPT_REMOTE" in source
     assert '"copyto"' in adapter_source
     assert "cryptcheck" in adapter_source
     assert not re.search(r"(?i)rclone(?:\.exe)?\s+sync\b", source + adapter_source)
@@ -43,7 +43,7 @@ def test_backup_produces_custom_postgres_and_consistent_sqlite_backups() -> None
     assert "--format=custom" in source or "-Fc" in source
     assert re.search(r"(?i)sqlite3(?:\.exe)?.*\.backup", source, re.DOTALL)
     assert not re.search(r"(?i)Copy-Item[^\n]*(status\.db|sqlite)", source)
-    assert "RCLONE_CRYPT_REMOTE" in source
+    assert "CLIPIA_RCLONE_CRYPT_REMOTE" in source
     assert "RCLONE_EXE" in source
     assert "Start-Process -FilePath $script:rcloneExe" in source
     assert "RedirectStandardOutput" in source and "RedirectStandardError" in source
@@ -79,6 +79,21 @@ def test_archive_uses_configured_rclone_executable() -> None:
     source = (REPO_ROOT / "scripts" / "archive_completed_jobs.py").read_text(encoding="utf-8")
 
     assert 'os.environ.get("RCLONE_EXE", "rclone")' in source
+
+
+def test_application_remote_name_cannot_override_the_rclone_crypt_backend() -> None:
+    operational_sources = "\n".join(
+        (
+            script("archive-completed-jobs.ps1"),
+            script("backup-services.ps1"),
+            (REPO_ROOT / "scripts" / "archive_completed_jobs.py").read_text(encoding="utf-8"),
+            (REPO_ROOT / "scripts" / "notebook" / "run-service-task.ps1").read_text(encoding="utf-8"),
+            (REPO_ROOT / "scripts" / "notebook" / "always-on.config.example.psd1").read_text(encoding="utf-8"),
+        )
+    )
+
+    assert "CLIPIA_RCLONE_CRYPT_REMOTE" in operational_sources
+    assert "RCLONE_CRYPT_REMOTE" not in operational_sources.replace("CLIPIA_RCLONE_CRYPT_REMOTE", "")
 
 
 def test_restore_uses_unique_isolated_destinations_and_emits_machine_readable_result() -> None:
@@ -183,7 +198,7 @@ def test_backup_refuses_filesystem_root_before_any_external_command(tmp_path: Pa
     environment = os.environ.copy()
     environment.update(
         {
-            "RCLONE_CRYPT_REMOTE": "archive-crypt:",
+            "CLIPIA_RCLONE_CRYPT_REMOTE": "archive-crypt:",
             "CLIPIA_DATABASE_URL": "postgresql://invalid/clipia",
             "TRACO_DATABASE_URL": "postgresql://invalid/traco",
         }
@@ -286,7 +301,7 @@ def test_restore_requires_exact_sqlite_quick_check_ok() -> None:
 @pytest.mark.parametrize("script_name", ["archive-completed-jobs.ps1", "backup-services.ps1"])
 def test_operational_entrypoints_accept_documented_defaults_in_whatif(script_name: str, tmp_path: Path) -> None:
     environment = os.environ.copy()
-    for variable in ("RCLONE_CRYPT_REMOTE", "CLIPIA_DATABASE_URL", "TRACO_DATABASE_URL"):
+    for variable in ("CLIPIA_RCLONE_CRYPT_REMOTE", "CLIPIA_DATABASE_URL", "TRACO_DATABASE_URL"):
         environment.pop(variable, None)
     completed = subprocess.run(
         [

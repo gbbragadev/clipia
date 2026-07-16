@@ -56,7 +56,9 @@ a senha: pare `AlwaysOn-*`, altere a senha do usuario local, atualize o PSD1 e
 execute novamente `install-startup-tasks.ps1`. Nunca habilite login automatico.
 
 Configure o `rclone crypt` fora dos repositorios. O runtime usa
-`RCLONE_CRYPT_REMOTE`, por exemplo `gdrive-crypt:always-on`, nunca o remote puro:
+`CLIPIA_RCLONE_CRYPT_REMOTE`, por exemplo `gdrive-crypt:always-on`, nunca o remote puro.
+O prefixo `CLIPIA_` e obrigatorio porque `RCLONE_CRYPT_REMOTE` e uma variavel reservada
+do backend crypt do proprio rclone e sobrescreveria o `remote` configurado:
 
 ```powershell
 $rcloneConfig = 'C:\ProgramData\ClipiaAlwaysOn\secrets\rclone.conf'
@@ -144,7 +146,7 @@ function Assert-NonEmptyFile([string]$Path, [string]$Label) {
 }
 
 $config = Import-PowerShellDataFile $private
-$remoteRoot = "$(([string]$config.Environment.RCLONE_CRYPT_REMOTE).TrimEnd('/'))/service-backups/daily"
+$remoteRoot = "$(([string]$config.Environment.CLIPIA_RCLONE_CRYPT_REMOTE).TrimEnd('/'))/service-backups/daily"
 $backup = Get-ChildItem $config.BackupRoot -Directory |
   Where-Object { Test-Path (Join-Path $_.FullName '.offsite-verified.json') } |
   Sort-Object Name -Descending | Select-Object -First 1
@@ -227,7 +229,7 @@ $ErrorActionPreference = 'Stop'
 $config = Import-PowerShellDataFile $private
 $version = '20260716T120000Z' # substitua pela versao escolhida
 if ($version -notmatch '^\d{8}T\d{6}Z$') { throw 'Versao de backup invalida.' }
-$remote = "$(([string]$config.Environment.RCLONE_CRYPT_REMOTE).TrimEnd('/'))/service-backups/daily/$version"
+$remote = "$(([string]$config.Environment.CLIPIA_RCLONE_CRYPT_REMOTE).TrimEnd('/'))/service-backups/daily/$version"
 $download = Join-Path $config.BackupRoot $version
 if (Test-Path -LiteralPath $download) { throw "Destino ja existe: $download" }
 

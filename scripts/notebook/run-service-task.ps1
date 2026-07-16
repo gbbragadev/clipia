@@ -44,7 +44,7 @@ function Set-ClipiaEnvironment {
         'TRACO_APP_ORIGIN', 'OPS_COMPANION_ORIGIN', 'KINDLE_ALLOWED_CIDRS',
         'EVOLUTION_API_URL', 'EVOLUTION_API_KEY', 'EVOLUTION_INSTANCE', 'WHATSAPP_TO',
         'ALERT_WHATSAPP_NUMBER', 'BACKUP_ROOT', 'RESTORE_RESULT_PATH',
-        'RESTORE_POSTGRES_ADMIN_URL', 'DISK_RESERVE_BYTES', 'RCLONE_CRYPT_REMOTE',
+        'RESTORE_POSTGRES_ADMIN_URL', 'DISK_RESERVE_BYTES', 'CLIPIA_RCLONE_CRYPT_REMOTE',
         'CLOUDFLARE_API_TOKEN'
     )
     $keys = @($config.Environment.Keys | Where-Object { $_ -notin $nonClipiaKeys })
@@ -145,7 +145,7 @@ switch ($TaskName) {
     }
     'Archive' {
         Set-ConfiguredEnvironment -Keys @(
-            'DATABASE_URL', 'RCLONE_CRYPT_REMOTE', 'RCLONE_CONFIG', 'RCLONE_EXE', 'STORAGE_DIR'
+            'DATABASE_URL', 'CLIPIA_RCLONE_CRYPT_REMOTE', 'RCLONE_CONFIG', 'RCLONE_EXE', 'STORAGE_DIR'
         )
         Set-TaskEnvironment
         $python = Join-Path $clipiaRoot '.venv312\Scripts\python.exe'
@@ -153,7 +153,7 @@ switch ($TaskName) {
     }
     'Backup' {
         Set-ConfiguredEnvironment -Keys @(
-            'CLIPIA_DATABASE_URL', 'TRACO_DATABASE_URL', 'RCLONE_CRYPT_REMOTE', 'RCLONE_CONFIG', 'RCLONE_EXE'
+            'CLIPIA_DATABASE_URL', 'TRACO_DATABASE_URL', 'CLIPIA_RCLONE_CRYPT_REMOTE', 'RCLONE_CONFIG', 'RCLONE_EXE'
         )
         Set-TaskEnvironment
         $statusDatabase = [string](Get-RequiredConfigValue -Config $config -Name 'StatusDatabasePath')

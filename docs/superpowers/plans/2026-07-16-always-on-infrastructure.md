@@ -87,7 +87,7 @@
 **Interfaces:**
 - Produces: one `JobArchive` per job with states `pending|uploaded|verified|purged|failed`, manifest path, verification timestamp, purge timestamp and last error.
 - Produces: manifest JSON containing job id, relative paths, sizes, SHA-256 hashes, archive timestamp and application commit.
-- Consumes: `RCLONE_CRYPT_REMOTE`; no crypt password or Drive token is stored in the repository.
+- Consumes: `CLIPIA_RCLONE_CRYPT_REMOTE`; no crypt password or Drive token is stored in the repository.
 
 - [ ] Write failing service tests proving upload failure/hash mismatch never purges local data, verified final files purge only after 90 days, and intermediate files wait 30 days.
 - [ ] Run RED tests.
