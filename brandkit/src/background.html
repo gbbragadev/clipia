@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="kit.css">
+<style>
+  body { width: 1080px; height: 1920px; }
+  .frame { background: var(--ink); }
+  .grid { display: none; }
+  html[data-v="grid"] .grid { display: block; }
+</style>
+</head>
+<body>
+<div class="frame">
+  <div class="ambient"></div>
+  <div class="grid"></div>
+  <div class="vignette"></div>
+  <div class="grain"></div>
+</div>
+<script>
+document.documentElement.dataset.v = new URLSearchParams(location.search).get("v") || "clean";
+</script>
+</body>
+</html>

@@ -1,0 +1,104 @@
+/* ClipIA brand kit — tokens e camadas compartilhadas (DESIGN.md Clipia) */
+@import url("fonts/fonts.css");
+
+:root {
+  --ink: #08090f;
+  --ink-2: #0b0d15;
+  --panel: #11141d;
+  --panel-2: #161a25;
+  --panel-3: #1c2130;
+  --coral: #ff5638;
+  --coral-soft: #ff7a61;
+  --azure: #3e9bff;
+  --mint: #43e0ad;
+  --cloud: #f2f5fa;
+  --mist: #a6afc2;
+  --mist-2: #8b93a8;
+  --muted: #7a8296;
+  --line: rgba(255, 255, 255, 0.08);
+  --grad: linear-gradient(135deg, #ff5638, #3e9bff);
+  --accent: var(--coral);
+}
+
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body { overflow: hidden; }
+body {
+  font-family: Geist, Inter, "Segoe UI", system-ui, sans-serif;
+  color: var(--cloud);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+.sora { font-family: Sora, Geist, "Segoe UI", sans-serif; }
+
+/* Artboard */
+.frame { position: relative; overflow: hidden; width: 100%; height: 100%; background: var(--ink-2); }
+
+/* Gradientes ambientes: enormes e quase invisíveis (coral 8-10%, azure 6-9%) */
+.ambient {
+  position: absolute; inset: 0;
+  background:
+    radial-gradient(120% 105% at -10% -8%, rgba(255, 86, 56, 0.11), transparent 58%),
+    radial-gradient(125% 115% at 110% 110%, rgba(62, 155, 255, 0.10), transparent 56%),
+    radial-gradient(85% 75% at 88% -12%, rgba(255, 122, 97, 0.05), transparent 60%);
+}
+.vignette {
+  position: absolute; inset: 0;
+  background: radial-gradient(140% 125% at 50% 44%, transparent 52%, rgba(0, 0, 0, 0.35) 100%);
+}
+.grid {
+  position: absolute; inset: 0;
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.035) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.035) 1px, transparent 1px);
+  background-size: 56px 56px;
+}
+.grain {
+  position: absolute; inset: 0; opacity: 0.16; mix-blend-mode: overlay;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='260' height='260'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='260' height='260' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+/* Fio de marca: o único lugar onde coral e azure se encontram */
+.hairline { height: 5px; border-radius: 3px; background: var(--grad); }
+
+/* Pill glass de categoria */
+.badge {
+  display: inline-flex; align-items: center; gap: 16px;
+  padding: 18px 34px; border-radius: 999px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--line);
+  font-weight: 600; font-size: 25px; letter-spacing: 0.12em;
+  text-transform: uppercase; color: var(--mist);
+  backdrop-filter: blur(8px);
+}
+.badge .dot {
+  width: 13px; height: 13px; border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 16px var(--accent);
+}
+
+/* Card de vidro */
+.glass {
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--line);
+  border-radius: 48px;
+  backdrop-filter: blur(8px);
+  box-shadow: 0 48px 96px rgba(0, 0, 0, 0.38);
+}
+
+/* Tipografia display */
+.title {
+  font-family: Sora, Geist, sans-serif;
+  font-weight: 800; letter-spacing: -0.025em; line-height: 1.05;
+  color: var(--cloud);
+}
+.subtitle { font-weight: 500; color: var(--mist); letter-spacing: -0.005em; }
+
+/* Lockup ClipIA */
+.lockup { display: inline-flex; align-items: center; }
+.lockup .word {
+  font-family: Sora, Geist, sans-serif; font-weight: 800;
+  letter-spacing: -0.035em; color: #fff;
+}
+.lockup .word .ia { color: var(--coral); }
+.lockup.on-light .word { color: var(--ink); }
+.lockup.on-light .word .ia { color: var(--coral); }
