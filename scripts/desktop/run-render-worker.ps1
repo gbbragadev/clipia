@@ -4,7 +4,7 @@ param([Parameter(Mandatory = $true)][string]$ConfigPath)
 $ErrorActionPreference = 'Stop'
 $config = Import-PowerShellDataFile -LiteralPath $ConfigPath
 $environment = $config.Environment
-foreach ($key in @('DATABASE_URL', 'REDIS_URL', 'RENDER_BACKEND_URL', 'STORAGE_DIR')) {
+foreach ($key in @('DATABASE_URL', 'REDIS_URL', 'RENDER_BACKEND_URL', 'STORAGE_DIR', 'JWT_SECRET')) {
     $value = [string]$environment[$key]
     if ([string]::IsNullOrWhiteSpace($value) -or $value -match 'CHANGE_ME') {
         throw "Ambiente do worker ausente: $key"
@@ -15,6 +15,7 @@ $env:DATABASE_URL = [string]$environment.DATABASE_URL
 $env:REDIS_URL = [string]$environment.REDIS_URL
 $env:RENDER_BACKEND_URL = [string]$environment.RENDER_BACKEND_URL
 $env:STORAGE_DIR = [string]$environment.STORAGE_DIR
+$env:JWT_SECRET = [string]$environment.JWT_SECRET
 if ($environment.DEVICE) { $env:DEVICE = [string]$environment.DEVICE }
 $env:WORKER_EXECUTION_TARGET = 'desktop'
 

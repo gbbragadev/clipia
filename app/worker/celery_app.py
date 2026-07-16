@@ -3,8 +3,11 @@ from datetime import timedelta
 from celery import Celery
 from celery.schedules import crontab
 
-from app.config import settings
+from app.config import settings, validate_production_settings
 from app.worker import worker_heartbeat  # noqa: F401 - registers worker lifecycle handlers
+
+# Falha rápido no boot se JWT_SECRET for fraco/default (evita HMAC silenciosamente errado)
+validate_production_settings(settings)
 
 celery_app = Celery("clipia", broker=settings.REDIS_URL, backend=settings.REDIS_URL)
 

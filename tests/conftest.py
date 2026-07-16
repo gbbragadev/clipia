@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 os.environ.setdefault("OPEN_ROUTER_API_KEY", "test-key")
 os.environ.setdefault("PEXELS_API_KEY", "test-key")
+os.environ.setdefault("JWT_SECRET", "test-jwt-secret-not-for-production-0123456789")
 
 from app.api import routes as api_routes
 from app.auth import routes as auth_routes
