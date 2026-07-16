@@ -189,6 +189,15 @@ def test_data_services_are_loopback_only() -> None:
     assert '"6382:6379"' not in compose.replace('"127.0.0.1:6382:6379"', "")
 
 
+def test_data_task_keeps_wsl_alive_while_docker_is_healthy() -> None:
+    source = read("run-data-services.ps1")
+
+    assert "while systemctl is-active --quiet docker" in source
+    assert "sleep 30" in source
+    assert source.index("up -d db") < source.index("while systemctl is-active --quiet docker")
+    assert "Keepalive do WSL encerrou inesperadamente" in source
+
+
 def test_smoke_is_read_only_by_default_and_public_kindle_is_negative() -> None:
     source = read("smoke-always-on.ps1")
     assert "[switch]$AllowRenderTest" in source

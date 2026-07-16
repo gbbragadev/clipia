@@ -58,3 +58,9 @@ if ($PSCmdlet.ShouldProcess('Traco PostgreSQL', 'Iniciar container no Docker Eng
     & wsl.exe -d $DistroName --exec docker compose --env-file $linuxEnv -f $tracoCompose up -d db
     if ($LASTEXITCODE -ne 0) { throw 'Falha ao iniciar os dados do Traco.' }
 }
+if ($PSCmdlet.ShouldProcess($DistroName, 'Manter WSL ativo enquanto Docker estiver saudavel')) {
+    & wsl.exe -d $DistroName -u root --exec bash -lc `
+        'while systemctl is-active --quiet docker; do sleep 30; done; exit 1'
+    if ($LASTEXITCODE -ne 0) { throw 'Docker Engine ficou inativo durante o keepalive do WSL.' }
+    throw 'Keepalive do WSL encerrou inesperadamente.'
+}
