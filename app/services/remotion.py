@@ -63,7 +63,7 @@ def _read_json(path: Path):
 
 
 def _backend_url(explicit: str | None = None) -> str:
-    return explicit or settings.BACKEND_URL or "http://127.0.0.1:8005"
+    return (explicit or settings.RENDER_BACKEND_URL).rstrip("/")
 
 
 def scene_sort_key(p: Path) -> int:
@@ -199,14 +199,11 @@ def invoke_remotion_render(
     timeout = timeout or settings.REMOTION_RENDER_TIMEOUT
     job_dir = settings.STORAGE_DIR / "jobs" / job_id
 
-    # Render server-side roda NA MESMA maquina do backend (worker local, deploy=checkout):
-    # buscar midia por BACKEND_URL publico faz hairpin localhost->Cloudflare->tunnel->localhost
-    # que ja passou de 30s por asset — estoura o delayRender de 28s do Remotion e mata o export.
-    # URLs publicas continuam valendo para o browser (composition endpoint usa BACKEND_URL).
-    local_backend = "http://127.0.0.1:8005"
+    # The worker may be remote. A private configured URL avoids a public
+    # Cloudflare hairpin without coupling rendering to a deployment topology.
     props = build_composition_props(
         job_id,
-        backend_url=local_backend,
+        backend_url=settings.RENDER_BACKEND_URL,
         audio_filename=audio_filename,
         default_music_asset_id=default_music_asset_id,
     )

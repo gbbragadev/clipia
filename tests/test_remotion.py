@@ -1,5 +1,6 @@
 import json
 
+import app.services.remotion as remotion
 from app.config import settings
 from app.services.remotion import build_composition_props
 
@@ -130,3 +131,45 @@ def test_build_props_applies_scene_order_only_to_authoritative_media(tmp_path, m
         "http://x:8005/storage/jobs/job5/media/scene_1.mp4",
     ]
     assert [scene["text"] for scene in props["scenes"]] == ["c", "a", "b"]
+
+
+def test_build_props_uses_configured_render_backend_url(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "STORAGE_DIR", tmp_path)
+    monkeypatch.setattr(settings, "BACKEND_URL", "https://public.example.test")
+    monkeypatch.setattr(settings, "RENDER_BACKEND_URL", "http://render-backend.internal:8005/")
+    job_dir = _make_job(tmp_path, "remote-render")
+    (job_dir / "script.json").write_text(json.dumps({"title": "T", "scenes": []}), encoding="utf-8")
+    (job_dir / "words.json").write_text("[]", encoding="utf-8")
+
+    props = build_composition_props("remote-render")
+
+    assert props["audioUrl"].split("?")[0] == (
+        "http://render-backend.internal:8005/storage/jobs/remote-render/narration.wav"
+    )
+
+
+def test_invoke_render_passes_configured_backend_to_props(tmp_path, monkeypatch):
+    output_path = tmp_path / "final.mp4"
+    output_path.write_bytes(b"rendered")
+    captured: dict[str, object] = {}
+
+    def fake_build(job_id, *, backend_url, audio_filename, default_music_asset_id):
+        captured.update(job_id=job_id, backend_url=backend_url)
+        return {}
+
+    class FakeProcess:
+        stdout: list[str] = []
+        returncode = 0
+
+        def wait(self, *, timeout):
+            captured["timeout"] = timeout
+
+    monkeypatch.setattr(settings, "STORAGE_DIR", tmp_path)
+    monkeypatch.setattr(settings, "RENDER_BACKEND_URL", "http://render-backend.internal:8005")
+    monkeypatch.setattr(remotion, "build_composition_props", fake_build)
+    monkeypatch.setattr(remotion.subprocess, "Popen", lambda *args, **kwargs: FakeProcess())
+    (tmp_path / "jobs" / "remote-render").mkdir(parents=True)
+
+    remotion.invoke_remotion_render("remote-render", str(output_path))
+
+    assert captured["backend_url"] == "http://render-backend.internal:8005"

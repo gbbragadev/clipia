@@ -1,27 +1,94 @@
-$keys = @('OPEN_ROUTER_API_KEY','GROQ_API_KEY','ELEVENLABS_API_KEY','PEXELS_API_KEY','OPENAI_API_KEY','CLOUDFLARE_API_TOKEN','RCLONE_EXE','TURNSTILE_SECRET_KEY')
-foreach ($k in $keys) {
-    $v = [Environment]::GetEnvironmentVariable($k, 'User')
-    if ($v) { Set-Item -Path "env:$k" -Value $v }
+param(
+    [ValidateSet('control', 'render.desktop', 'render.notebook')]
+    [string]$Queue = 'render.desktop',
+
+    [ValidateSet('desktop', 'notebook')]
+    [string]$ExecutionTarget = 'desktop',
+
+    [ValidateRange(1, 64)]
+    [int]$Concurrency = 1,
+
+    [ValidateSet('Normal', 'BelowNormal')]
+    [string]$PriorityClass = 'Normal'
+)
+
+$ErrorActionPreference = 'Stop'
+
+if ($Queue -eq 'render.desktop' -and $ExecutionTarget -ne 'desktop') {
+    throw 'render.desktop requires ExecutionTarget=desktop'
 }
-$root = 'C:\Dev\clipia'
+if ($Queue -eq 'render.notebook' -and $ExecutionTarget -ne 'notebook') {
+    throw 'render.notebook requires ExecutionTarget=notebook'
+}
+
+$keys = @(
+    'OPEN_ROUTER_API_KEY',
+    'GROQ_API_KEY',
+    'ELEVENLABS_API_KEY',
+    'PEXELS_API_KEY',
+    'OPENAI_API_KEY',
+    'CLOUDFLARE_API_TOKEN',
+    'RCLONE_EXE',
+    'TURNSTILE_SECRET_KEY',
+    'REDIS_URL',
+    'RENDER_BACKEND_URL'
+)
+foreach ($key in $keys) {
+    $value = [Environment]::GetEnvironmentVariable($key, 'User')
+    if ($value) {
+        Set-Item -Path "env:$key" -Value $value
+    }
+}
+
+$env:WORKER_EXECUTION_TARGET = $ExecutionTarget
+$root = Split-Path -Parent $PSScriptRoot
+$storage = Join-Path $root 'storage'
+$python = Join-Path $root '.venv312\Scripts\python.exe'
+$queueLogName = $Queue.Replace('.', '-')
+$workerLog = Join-Path $storage "worker-$queueLogName.log"
+$workerErrorLog = Join-Path $storage "worker-$queueLogName.err.log"
+New-Item -ItemType Directory -Force -Path $storage | Out-Null
 Set-Location $root
 
-# Beat como PROCESSO SEPARADO: o celery REJEITA -B no Windows ("does not work on
-# Windows"). Sem beat, cleanup_old_jobs/cleanup_orphan_files nunca rodam. O watchdog
-# de jobs travados NAO depende do beat (thread daemon via worker_ready no worker).
-# Guard anti-duplicata: relancamentos do script nao podem empilhar beats (agendariam
-# as tasks em dobro).
-$existingBeat = Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
-    Where-Object { $_.CommandLine -match 'celery' -and $_.CommandLine -match '\bbeat\b' }
-if (-not $existingBeat) {
-    Start-Process -WindowStyle Hidden -FilePath "$root\.venv312\Scripts\python.exe" `
-        -ArgumentList '-m','celery','-A','app.worker.celery_app','beat','-s',"$root\storage\celerybeat-schedule",'-l','info' `
-        -WorkingDirectory $root `
-        -RedirectStandardOutput "$root\storage\beat.log" -RedirectStandardError "$root\storage\beat.err.log"
+# Only the control worker owns Celery Beat. Render workers consume one queue and
+# never schedule control-plane tasks.
+if ($Queue -eq 'control') {
+    $existingBeat = Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
+        Where-Object { $_.CommandLine -match 'celery' -and $_.CommandLine -match '\bbeat\b' }
+    if (-not $existingBeat) {
+        Start-Process -WindowStyle Hidden -FilePath $python `
+            -ArgumentList '-m', 'celery', '-A', 'app.worker.celery_app', 'beat', '-s', (Join-Path $storage 'celerybeat-schedule'), '-l', 'info' `
+            -WorkingDirectory $root `
+            -RedirectStandardOutput (Join-Path $storage 'beat.log') `
+            -RedirectStandardError (Join-Path $storage 'beat.err.log')
+    }
 }
 
+$workerArguments = @(
+    '-m', 'celery',
+    '-A', 'app.worker.celery_app',
+    'worker',
+    '-l', 'info',
+    "--concurrency=$Concurrency",
+    '--pool=solo',
+    "--queues=$Queue"
+)
+
 while ($true) {
-    & .\.venv312\Scripts\python.exe -m celery -A app.worker.celery_app worker -l info --concurrency=1 --pool=solo *>&1 | Out-File -Append -Encoding utf8 "$root\storage\worker.log"
-    Add-Content -Path "$root\storage\worker.log" -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') Worker encerrou. Reiniciando em 5s..."
-    Start-Sleep 5
+    $workerProcess = Start-Process -FilePath $python `
+        -ArgumentList $workerArguments `
+        -WorkingDirectory $root `
+        -NoNewWindow `
+        -PassThru `
+        -RedirectStandardOutput $workerLog `
+        -RedirectStandardError $workerErrorLog
+    if (-not $workerProcess.HasExited) {
+        $workerProcess.PriorityClass = [System.Enum]::Parse(
+            [System.Diagnostics.ProcessPriorityClass],
+            $PriorityClass
+        )
+    }
+    $workerProcess.WaitForExit()
+    Add-Content -Path $workerLog -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') Worker $Queue encerrou. Reiniciando em 5s..."
+    Start-Sleep -Seconds 5
 }

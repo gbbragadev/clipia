@@ -67,6 +67,7 @@ class Settings(BaseSettings):
     DESKTOP_WAKE_TIMEOUT_SECONDS: int = 180
     DESKTOP_WOL_MAC: str = ""
     DESKTOP_WOL_BROADCAST: str = "255.255.255.255"
+    WORKER_EXECUTION_TARGET: Literal["desktop", "notebook"] = "notebook"
 
     # Paths
     STORAGE_DIR: Path = BASE_DIR / "storage"
@@ -92,6 +93,7 @@ class Settings(BaseSettings):
     # Render engine para o export editado (hibrido: FFmpeg na geracao inicial, Remotion no export)
     RENDER_ENGINE: str = "remotion"  # "remotion" | "ffmpeg"
     REMOTION_RENDER_TIMEOUT: int = 300
+    RENDER_BACKEND_URL: str = "http://127.0.0.1:8005"
 
     # Selecao de midia: "heuristic" (default, sem dep) | "clip" (rerank semantico, exige sentence-transformers)
     MEDIA_RERANK: str = "heuristic"
