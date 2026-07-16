@@ -78,6 +78,14 @@ def test_recursive_acl_grants_are_inherited_from_the_tree_root() -> None:
     assert "Set-PrivateDirectoryTreeAcl -Path $path" in bootstrap
     assert "Set-PrivateDirectoryTreeAcl -Path $wslInstallRoot" in bootstrap
     assert not re.search(r"/grant:r[^\r\n]+\(OI\)\(CI\)[^\r\n]+/T\s+/C", bootstrap)
+    grant_helper = common.split("function Grant-DirectoryTreeAccess", 1)[1].split(
+        "function Set-PrivateDirectoryTreeAcl", 1
+    )[0]
+    private_helper = common.split("function Set-PrivateDirectoryTreeAcl", 1)[1].split("function Set-PrivateFileAcl", 1)[
+        0
+    ]
+    assert "Reset-DirectoryChildrenAcl" not in grant_helper
+    assert "Reset-DirectoryChildrenAcl" in private_helper
 
 
 def test_docker_is_enabled_only_after_wsl_restarts_with_systemd() -> None:

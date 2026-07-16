@@ -173,7 +173,6 @@ function Grant-DirectoryTreeAccess {
     )
     & icacls.exe $Path /grant:r "${ServicePrincipal}:(OI)(CI)($ServiceRights)" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Falha ao conceder acesso na raiz da arvore.' }
-    Reset-DirectoryChildrenAcl -Path $Path
 }
 
 function Set-PrivateDirectoryTreeAcl {
