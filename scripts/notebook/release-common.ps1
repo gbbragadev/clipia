@@ -322,11 +322,24 @@ function Resume-ServiceTaskTriggers([string[]]$TaskNames) {
 }
 
 function Get-ClipiaListenerSpecs {
-    param([Parameter(Mandatory = $true)][string]$ExpectedRoot)
+    param(
+        [Parameter(Mandatory = $true)][string]$ExpectedRoot,
+        [switch]$AllowLegacyFrontend
+    )
 
     $root = Resolve-AbsolutePath $ExpectedRoot
     $pythonPattern = [Regex]::Escape((Join-Path $root '.venv312\Scripts\python.exe'))
     $frontendPattern = [Regex]::Escape((Join-Path $root 'frontend'))
+    $standaloneFrontendPattern = $frontendPattern + '[\\/].*?[\\/]standalone[\\/]server\.js(?:"|\s|$)'
+    $frontendCommandPattern = $standaloneFrontendPattern
+    if ($AllowLegacyFrontend) {
+        # One-time bootstrap/rollback compatibility for the captured pre-release
+        # Next CLI runtime. The executable must still live below ExpectedRoot;
+        # arbitrary `next start` listeners remain untrusted.
+        $legacyFrontendPattern = $frontendPattern +
+            '[\\/]+node_modules[\\/]+(?:\.bin[\\/]+\.\.[\\/]+next|next)[\\/]+dist[\\/]+bin[\\/]+next(?:"|\s).*?\bstart\b.*?(?:-p|--port)(?:=|\s+)3003\b'
+        $frontendCommandPattern = '(?:' + $standaloneFrontendPattern + '|' + $legacyFrontendPattern + ')'
+    }
     return @(
         [pscustomobject]@{
             Port = 8005
@@ -336,7 +349,7 @@ function Get-ClipiaListenerSpecs {
         [pscustomobject]@{
             Port = 3003
             Label = 'Clipia frontend'
-            CommandPattern = '(?i)' + $frontendPattern + '[\\/].*?[\\/]standalone[\\/]server\.js(?:"|\s|$)'
+            CommandPattern = '(?i)' + $frontendCommandPattern
         },
         [pscustomobject]@{
             Port = 8090
@@ -349,11 +362,13 @@ function Get-ClipiaListenerSpecs {
 function Get-ClipiaListenerProcessIds {
     param(
         [Parameter(Mandatory = $true)][string]$ExpectedRoot,
-        [switch]$RequireAll
+        [switch]$RequireAll,
+        [switch]$AllowLegacyFrontend
     )
 
     $processIds = [Collections.Generic.HashSet[int]]::new()
-    foreach ($listener in @(Get-ClipiaListenerSpecs -ExpectedRoot $ExpectedRoot)) {
+    foreach ($listener in @(Get-ClipiaListenerSpecs -ExpectedRoot $ExpectedRoot `
+        -AllowLegacyFrontend:$AllowLegacyFrontend)) {
         $connections = @(Get-NetTCPConnection -LocalPort $listener.Port -State Listen -ErrorAction SilentlyContinue)
         if ($RequireAll -and $connections.Count -eq 0) {
             throw "$($listener.Label) listener is missing."
@@ -392,11 +407,15 @@ function Test-ProcessTreeCommandPattern {
 }
 
 function Stop-ClipiaRuntimeProcesses {
-    param([Parameter(Mandatory = $true)][string]$ExpectedRoot)
+    param(
+        [Parameter(Mandatory = $true)][string]$ExpectedRoot,
+        [switch]$AllowLegacyFrontend
+    )
 
     # Encerra apenas listeners e processos Celery inequivocamente do Clipia.
     $processIds = [Collections.Generic.HashSet[int]]::new()
-    foreach ($processId in @(Get-ClipiaListenerProcessIds -ExpectedRoot $ExpectedRoot)) {
+    foreach ($processId in @(Get-ClipiaListenerProcessIds -ExpectedRoot $ExpectedRoot `
+        -AllowLegacyFrontend:$AllowLegacyFrontend)) {
         [void]$processIds.Add([int]$processId)
     }
     $rootPattern = [Regex]::Escape((Resolve-AbsolutePath $ExpectedRoot))
@@ -646,24 +665,27 @@ function Start-LegacyClipiaRuntime {
     Wait-HttpContract -Url 'http://127.0.0.1:8005/health' -TimeoutSeconds 120
     Wait-HttpContract -Url 'http://127.0.0.1:3003/' -TimeoutSeconds 120
     Wait-HttpContract -Url 'http://127.0.0.1:8090/health/disk' -ExpectedStatusValue 'healthy' -TimeoutSeconds 60
-    [void](Get-ClipiaListenerProcessIds -ExpectedRoot $ActiveRoot -RequireAll)
+    [void](Get-ClipiaListenerProcessIds -ExpectedRoot $ActiveRoot -RequireAll -AllowLegacyFrontend)
 }
 
 function Stop-ClipiaReleaseRuntime {
     param(
         [Parameter(Mandatory = $true)][string[]]$TaskNames,
-        [Parameter(Mandatory = $true)][string]$ActiveRoot
+        [Parameter(Mandatory = $true)][string]$ActiveRoot,
+        [switch]$AllowLegacyFrontend
     )
     # Validate ownership before task mutation, then again after the launchers
     # stop, matching the secondary publisher's listener-replacement defense.
-    [void](Get-ClipiaListenerProcessIds -ExpectedRoot $ActiveRoot)
+    [void](Get-ClipiaListenerProcessIds -ExpectedRoot $ActiveRoot `
+        -AllowLegacyFrontend:$AllowLegacyFrontend)
     Set-ServiceTasksState -TaskNames $TaskNames -State Stop
     Start-Sleep -Seconds 3
-    Stop-ClipiaRuntimeProcesses -ExpectedRoot $ActiveRoot
+    Stop-ClipiaRuntimeProcesses -ExpectedRoot $ActiveRoot -AllowLegacyFrontend:$AllowLegacyFrontend
 
     $deadline = (Get-Date).AddSeconds(15)
     do {
-        $busy = @(Get-ClipiaListenerSpecs -ExpectedRoot $ActiveRoot | Where-Object {
+        $busy = @(Get-ClipiaListenerSpecs -ExpectedRoot $ActiveRoot `
+            -AllowLegacyFrontend:$AllowLegacyFrontend | Where-Object {
             Get-NetTCPConnection -LocalPort $_.Port -State Listen -ErrorAction SilentlyContinue
         })
         if ($busy.Count -eq 0) { return }

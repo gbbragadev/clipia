@@ -260,6 +260,44 @@ def test_primary_runtime_validates_listener_ownership_before_stop_and_after_star
     assert "if ($response.StatusCode -eq 200)" in common
 
 
+def test_legacy_next_cli_listener_ownership_is_explicit_and_root_scoped() -> None:
+    common = NOTEBOOK / "release-common.ps1"
+    completed = run_powershell(
+        f". {ps_literal(common)}; "
+        "$root='C:\\Services\\clipia'; "
+        "$strict=(Get-ClipiaListenerSpecs -ExpectedRoot $root | Where-Object Port -eq 3003).CommandPattern; "
+        "$legacy=(Get-ClipiaListenerSpecs -ExpectedRoot $root -AllowLegacyFrontend | "
+        "Where-Object Port -eq 3003).CommandPattern; "
+        "$standalone='C:\\Services\\clipia\\frontend\\.next\\standalone\\server.js'; "
+        '$ownedLegacy=\'"node"   "C:\\Services\\clipia\\frontend\\node_modules\\.bin\\\\..\\next\\dist\\bin\\next" start -p 3003\'; '
+        '$outsideLegacy=\'"node"   "C:\\Services\\other\\frontend\\node_modules\\.bin\\\\..\\next\\dist\\bin\\next" start -p 3003\'; '
+        "if($standalone -notmatch $strict -or $standalone -notmatch $legacy){exit 31}; "
+        "if($ownedLegacy -match $strict){exit 32}; "
+        "if($ownedLegacy -notmatch $legacy){exit 33}; "
+        "if($outsideLegacy -match $legacy){exit 34}"
+    )
+    assert completed.returncode == 0, completed.stderr + completed.stdout
+
+
+def test_publish_enables_legacy_ownership_only_for_the_captured_legacy_target() -> None:
+    publish = read("publish-release.ps1")
+    common = read("release-common.ps1")
+
+    assert "-AllowLegacyFrontend:$entryWasLegacy" in publish
+    assert "$stopTarget = Get-JunctionTarget $active" in publish
+    assert "$stopTargetIsLegacy = $entryWasLegacy -and $stopTarget -eq $entryTarget" in publish
+    assert "-AllowLegacyFrontend:$stopTargetIsLegacy" in publish
+
+    legacy_start = common.split("function Start-LegacyClipiaRuntime", 1)[1].split(
+        "function Stop-ClipiaReleaseRuntime", 1
+    )[0]
+    strict_start = common.split("function Start-ClipiaReleaseRuntime", 1)[1].split(
+        "function Start-LegacyClipiaRuntime", 1
+    )[0]
+    assert "Get-ClipiaListenerProcessIds -ExpectedRoot $ActiveRoot -RequireAll -AllowLegacyFrontend" in legacy_start
+    assert "AllowLegacyFrontend" not in strict_start
+
+
 def test_legacy_first_cut_rollback_is_explicit_captured_and_emergency_only() -> None:
     publish = read("publish-release.ps1")
     rollback = read("rollback-release.ps1")

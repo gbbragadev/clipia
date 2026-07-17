@@ -177,7 +177,8 @@ try {
     $maintenanceToResume = @(Suspend-ServiceTaskTriggers -TaskNames $maintenanceTasks)
 
     $runtimeMutationStarted = $true
-    Stop-ClipiaReleaseRuntime -TaskNames $runtimeTasks -ActiveRoot $active
+    Stop-ClipiaReleaseRuntime -TaskNames $runtimeTasks -ActiveRoot $active `
+        -AllowLegacyFrontend:$entryWasLegacy
     [void](Restore-PreviousServiceJunction -ActivePath $active)
     if (-not $SkipMigrations) {
         $savedEnvironment = Import-ReleaseMigrationEnvironment -SecretsPath $SecretsPath -ServicesRoot $services
@@ -222,7 +223,10 @@ catch {
     $rollbackFailure = $null
     if ($runtimeMutationStarted) {
         try {
-            Stop-ClipiaReleaseRuntime -TaskNames $runtimeTasks -ActiveRoot $active
+            $stopTarget = Get-JunctionTarget $active
+            $stopTargetIsLegacy = $entryWasLegacy -and $stopTarget -eq $entryTarget
+            Stop-ClipiaReleaseRuntime -TaskNames $runtimeTasks -ActiveRoot $active `
+                -AllowLegacyFrontend:$stopTargetIsLegacy
             $services = Resolve-AbsolutePath $ServicesRoot
             $releases = Assert-PathWithin -Path (Join-Path $services 'releases') -Parent $services
             $active = Assert-PathWithin -Path (Join-Path $services 'clipia') -Parent $services
