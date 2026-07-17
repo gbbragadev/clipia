@@ -23,6 +23,9 @@ export const CTA_LABEL = "Criar vídeo grátis";
 export const FREE_CLAIM =
   "Comece com 2 créditos grátis — até 2 vídeos com voz padrão. Sem cartão.";
 
+export const GENERATION_TIME_CLAIM =
+  "Geração leva ~5 minutos — você pode gerar outros enquanto espera.";
+
 export const NAV_LINKS = [
   { label: "Antes e depois", href: "#prova" },
   { label: "Para quem", href: "#para-quem" },

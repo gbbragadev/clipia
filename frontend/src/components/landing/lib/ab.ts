@@ -9,6 +9,7 @@ import type { SelectedPackage } from "@/lib/package-intent";
 import {
   AB_DEFAULTS,
   FREE_CLAIM,
+  GENERATION_TIME_CLAIM,
   SITE,
   type AbSection,
   type AbVariant,
@@ -21,7 +22,7 @@ import {
  * aplicada no cliente e viaja no CTA via utm_content (medição por variante).
  */
 interface AbFile {
-  knobs?: { showBonusBadge?: boolean; freeClaim?: string };
+  knobs?: { showBonusBadge?: boolean; freeClaim?: string; generationTimeClaim?: string };
   sections?: Partial<Record<AbSection, Partial<Record<AbVariant, string>>>>;
 }
 
@@ -34,6 +35,7 @@ interface AbContextValue {
   signup: (placement: string, selectedPackage?: SelectedPackage) => string;
   showBonusBadge: boolean;
   freeClaim: string;
+  generationTimeClaim: string;
 }
 
 const AbContext = createContext<AbContextValue | null>(null);
@@ -98,6 +100,7 @@ export function AbProvider({ children }: { children: ReactNode }) {
       signup,
       showBonusBadge: file?.knobs?.showBonusBadge ?? true,
       freeClaim: file?.knobs?.freeClaim ?? FREE_CLAIM,
+      generationTimeClaim: file?.knobs?.generationTimeClaim ?? GENERATION_TIME_CLAIM,
     };
   }, [attribution, file, variant]);
 

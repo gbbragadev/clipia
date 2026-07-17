@@ -75,6 +75,7 @@ export default function TemplateSelector({ selected, onSelect, disabled, templat
             key={t.id}
             onClick={() => onSelect(t.id)}
             disabled={disabled}
+            aria-pressed={selected === t.id}
             className={`flex items-start gap-3 p-3 sm:p-4 rounded-xl border text-left transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
               selected === t.id
                 ? 'bg-coral/10 border-coral/60'

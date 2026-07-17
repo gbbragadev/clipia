@@ -109,7 +109,7 @@ export function EditorLayout() {
             </>
           )}
           <ResetEditorButton jobId={jobId} />
-          <button className="editor-header__export inline-flex items-center gap-1.5" onClick={() => setShowExport(true)}><Download className="w-3.5 h-3.5" /> Exportar</button>
+          <button className="editor-header__export inline-flex items-center gap-1.5" onClick={() => setShowExport(true)} aria-label="Exportar vídeo com suas edições"><Download className="w-3.5 h-3.5" /> Exportar</button>
         </div>
       </header>
 

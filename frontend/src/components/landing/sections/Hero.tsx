@@ -69,7 +69,10 @@ export function Hero() {
             </Reveal>
 
             <Reveal delay={280}>
-              <p className="mt-3 text-[13px] text-mist-2">{ab.freeClaim}</p>
+              <div className="mt-3 space-y-1">
+                <p className="text-[13px] text-mist-2">{ab.freeClaim}</p>
+                <p className="text-[12px] text-mist-2 opacity-75">{ab.generationTimeClaim}</p>
+              </div>
             </Reveal>
 
             <Reveal delay={330}>

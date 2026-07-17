@@ -702,6 +702,11 @@ export default function GenerateForm({ onJobCreated, prefillTopic, prefillTrendC
         </div>
       )}
 
+      {/* expectativa de tempo — honesto e discreto */}
+      <p className="text-center text-[11px] text-[var(--text-tertiary)] mb-3">
+        Geração leva ~5 minutos — você pode gerar outros enquanto espera.
+      </p>
+
       {/* Generate button */}
       <button
         onClick={handleGenerate}
