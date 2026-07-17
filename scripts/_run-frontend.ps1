@@ -12,7 +12,7 @@ $runtimeRoot = if ($env:SERVICE_RUNTIME_DIR) {
 }
 $logPath = Join-Path $runtimeRoot "frontend.log"
 New-Item -ItemType Directory -Path (Split-Path -Parent $logPath) -Force | Out-Null
-Set-Location $frontendRoot
+. (Join-Path $PSScriptRoot "_frontend-standalone-runtime.ps1")
 
 while ($true) {
     $activeDistDir = ".next"
@@ -21,18 +21,11 @@ while ($true) {
     }
 
     try {
-        if ([System.IO.Path]::IsPathRooted($activeDistDir)) { throw "absolute NEXT_DIST_DIR rejected" }
-        $resolvedFrontend = [System.IO.Path]::GetFullPath($frontendRoot).TrimEnd('\')
-        $resolvedBuild = [System.IO.Path]::GetFullPath((Join-Path $frontendRoot $activeDistDir))
-        if (-not $resolvedBuild.StartsWith("$resolvedFrontend\", [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "NEXT_DIST_DIR escaped frontend root"
-        }
-        if (-not (Test-Path -LiteralPath (Join-Path $resolvedBuild "BUILD_ID"))) {
-            throw "BUILD_ID missing from $activeDistDir"
-        }
-
-        $env:NEXT_DIST_DIR = $activeDistDir
-        & npm.cmd run start -- -p 3003 *>&1 | Out-File -Append -Encoding utf8 $logPath
+        $runtime = Prepare-FrontendStandaloneRuntime -FrontendRoot $frontendRoot -DistDir $activeDistDir
+        Set-Location $runtime.WorkingDirectory
+        $env:PORT = "3003"
+        $env:HOSTNAME = "127.0.0.1"
+        & node.exe $runtime.ServerPath *>&1 | Out-File -Append -Encoding utf8 $logPath
     } catch {
         Add-Content -Path $logPath -Value "$(Get-Date -Format o) Frontend launcher rejected build: $($_.Exception.Message)"
     }

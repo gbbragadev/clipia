@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="kit.css">
+<style>
+  body { width: 1080px; height: 1080px; }
+  .content { position: absolute; inset: 0; padding: 72px; }
+  .lockup { display: flex; gap: 22px; }
+  .lockup .mark { width: 84px; height: 84px; }
+  .lockup .word { font-size: 54px; }
+  .badge { margin-top: 84px; }
+  .title { margin-top: 56px; font-size: 118px; line-height: 1.04; }
+  .subtitle { margin-top: 48px; font-size: 38px; }
+  .cta {
+    position: absolute; left: 72px; bottom: 84px;
+    display: inline-flex; align-items: center; gap: 18px;
+    padding: 30px 56px; border-radius: 28px;
+    background: var(--grad);
+    font-weight: 700; font-size: 34px; color: #fff; letter-spacing: 0.01em;
+    box-shadow: 0 24px 60px rgba(255, 86, 56, 0.28);
+  }
+  .cta svg { width: 30px; height: 30px; }
+</style>
+</head>
+<body>
+<div class="frame">
+  <div class="ambient"></div>
+  <div class="grid"></div>
+  <div class="vignette"></div>
+  <div class="content">
+    <div class="lockup">
+      <svg class="mark" viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg">
+        <defs><linearGradient id="mbg" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#ff5638" stop-opacity=".32"/>
+          <stop offset=".55" stop-color="#ff5638" stop-opacity=".05"/>
+          <stop offset="1" stop-color="#3e9bff" stop-opacity=".22"/>
+        </linearGradient></defs>
+        <rect x="2" y="2" width="36" height="36" rx="10" fill="#11141d"/>
+        <rect x="2" y="2" width="36" height="36" rx="10" fill="url(#mbg)"/>
+        <rect x="2.5" y="2.5" width="35" height="35" rx="9.5" stroke="#fff" stroke-opacity=".14" stroke-width=".6" fill="none"/>
+        <path d="M15 12.5L28 20L15 27.5V12.5Z" fill="#ff5638"/>
+        <circle cx="29.5" cy="29.5" r="2.6" fill="#43e0ad"/>
+      </svg>
+      <span class="word">Clip<span class="ia">IA</span></span>
+    </div>
+    <div class="badge"><span class="dot"></span><span>Vídeo curto com IA</span></div>
+    <h1 class="title">CRIE.<br>REVISE.<br>PUBLIQUE.</h1>
+    <p class="subtitle">Roteiro, voz, legendas e edição no navegador.</p>
+    <div class="cta">
+      <svg viewBox="0 0 24 24"><path d="M7 5L19 12L7 19V5Z" fill="#fff"/></svg>
+      clipia.com.br
+    </div>
+  </div>
+  <div class="grain"></div>
+</div>
+</body>
+</html>

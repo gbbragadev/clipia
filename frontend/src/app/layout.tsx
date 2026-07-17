@@ -50,6 +50,11 @@ export const metadata: Metadata = {
     images: ["/og-image.png"],
   },
   metadataBase: new URL(SITE.url),
+  verification: {
+    other: {
+      "facebook-domain-verification": "uqtl2q4g4icd8ql6pdhsvfuqkzd4ij",
+    },
+  },
 };
 
 export const viewport: Viewport = {

@@ -25,7 +25,7 @@ while ($true) {
     $previousErrorActionPreference = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
-        & .\.venv312\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8005 *>&1 | Out-File -Append -Encoding utf8 $logPath
+        & .\.venv312\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8005 --no-access-log *>&1 | Out-File -Append -Encoding utf8 $logPath
     }
     finally {
         $ErrorActionPreference = $previousErrorActionPreference

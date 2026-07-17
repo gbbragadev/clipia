@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="kit.css">
+<style>
+  body { width: 1280px; height: 720px; }
+  .content { position: absolute; inset: 0; padding: 56px 64px; }
+  .hairline { position: absolute; top: 56px; left: 64px; right: 64px; }
+  .badge { position: absolute; top: 118px; left: 64px; padding: 13px 26px; font-size: 20px; gap: 12px; }
+  .badge .dot { width: 10px; height: 10px; }
+  .title { position: absolute; top: 226px; left: 64px; width: 760px; font-size: 88px; line-height: 1.06; }
+  .lockup { position: absolute; left: 64px; bottom: 56px; gap: 18px; }
+  .lockup .mark { width: 72px; height: 72px; }
+  .lockup .word { font-size: 46px; }
+  .device {
+    position: absolute; right: 64px; top: 122px; width: 300px; height: 476px;
+    border-radius: 40px; padding: 26px;
+    display: flex; flex-direction: column; gap: 20px;
+  }
+  .thumb {
+    flex: 1; border-radius: 22px; position: relative; overflow: hidden;
+    background:
+      radial-gradient(120% 100% at 15% 0%, rgba(255, 86, 56, 0.30), transparent 60%),
+      radial-gradient(130% 110% at 100% 100%, rgba(62, 155, 255, 0.26), transparent 58%),
+      #161a25;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .playring {
+    width: 108px; height: 108px; border-radius: 50%;
+    border: 3px solid var(--coral); background: rgba(8, 9, 15, 0.55);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .playring svg { width: 44px; height: 44px; margin-left: 6px; }
+  .cap { height: 14px; border-radius: 7px; background: var(--panel-3); position: relative; overflow: hidden; }
+  .cap::after { content: ""; position: absolute; inset: 0; border-radius: 7px; }
+  .cap.a { width: 82%; } .cap.a::after { background: var(--coral); opacity: .9; }
+  .cap.b { width: 58%; } .cap.b::after { background: var(--mint); opacity: .9; }
+  .capbar { height: 7px; border-radius: 4px; background: var(--panel-3); position: relative; }
+  .capbar::after { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 66%; border-radius: 4px; background: var(--grad); }
+</style>
+</head>
+<body>
+<div class="frame">
+  <div class="ambient"></div>
+  <div class="grid"></div>
+  <div class="vignette"></div>
+  <div class="content">
+    <div class="hairline"></div>
+    <div class="badge"><span class="dot"></span><span>YouTube + IA</span></div>
+    <h1 class="title">3 TESTES PARA<br>NÃO SER<br>REPETITIVO</h1>
+    <div class="device glass">
+      <div class="thumb">
+        <div class="playring"><svg viewBox="0 0 24 24"><path d="M6 4.5L20 12L6 19.5V4.5Z" fill="#ff5638"/></svg></div>
+      </div>
+      <div class="cap a"></div>
+      <div class="cap b"></div>
+      <div class="capbar"></div>
+    </div>
+    <div class="lockup">
+      <svg class="mark" viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg">
+        <defs><linearGradient id="mbg" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#ff5638" stop-opacity=".32"/>
+          <stop offset=".55" stop-color="#ff5638" stop-opacity=".05"/>
+          <stop offset="1" stop-color="#3e9bff" stop-opacity=".22"/>
+        </linearGradient></defs>
+        <rect x="2" y="2" width="36" height="36" rx="10" fill="#11141d"/>
+        <rect x="2" y="2" width="36" height="36" rx="10" fill="url(#mbg)"/>
+        <rect x="2.5" y="2.5" width="35" height="35" rx="9.5" stroke="#fff" stroke-opacity=".14" stroke-width=".6" fill="none"/>
+        <path d="M15 12.5L28 20L15 27.5V12.5Z" fill="#ff5638"/>
+        <circle cx="29.5" cy="29.5" r="2.6" fill="#43e0ad"/>
+      </svg>
+      <span class="word">Clip<span class="ia">IA</span></span>
+    </div>
+  </div>
+  <div class="grain"></div>
+</div>
+</body>
+</html>
