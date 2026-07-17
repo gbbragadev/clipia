@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
+import os
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -73,7 +76,9 @@ def test_recursive_acl_grants_are_inherited_from_the_tree_root() -> None:
     assert "function Grant-DirectoryTreeAccess" in common
     assert "function Set-PrivateDirectoryTreeAcl" in common
     assert "Reset-DirectoryChildrenAcl" in common
-    assert "& icacls.exe $children /reset /T /C /L" in common
+    assert "Get-DirectoryAclResetPlan" in common
+    assert "[IO.FileAttributes]::ReparsePoint" in common
+    assert "'/Q'" in common
     assert "Grant-DirectoryTreeAccess -Path $repository" in bootstrap
     assert "Set-PrivateDirectoryTreeAcl -Path $path" in bootstrap
     assert "Set-PrivateDirectoryTreeAcl -Path $wslInstallRoot" in bootstrap
@@ -86,6 +91,71 @@ def test_recursive_acl_grants_are_inherited_from_the_tree_root() -> None:
     ]
     assert "Reset-DirectoryChildrenAcl" not in grant_helper
     assert "Reset-DirectoryChildrenAcl" in private_helper
+
+
+@pytest.mark.skipif(os.name != "nt", reason="ACL and junction behavior is Windows-specific")
+def test_acl_reset_does_not_follow_reparse_points_or_fail_on_dangling_junctions(tmp_path: Path) -> None:
+    common = NOTEBOOK / "common.ps1"
+    script = tmp_path / "exercise-acl-reset.ps1"
+    root = tmp_path / "services"
+    physical = root / "release" / "nested"
+    external = tmp_path / "external"
+    dangling_target = tmp_path / "removed-target"
+    script.write_text(
+        f"""
+$ErrorActionPreference = 'Stop'
+. '{str(common).replace("'", "''")}'
+$root = '{str(root).replace("'", "''")}'
+$physical = '{str(physical).replace("'", "''")}'
+$external = '{str(external).replace("'", "''")}'
+$danglingTarget = '{str(dangling_target).replace("'", "''")}'
+New-Item -ItemType Directory -Path $physical, $external, $danglingTarget -Force | Out-Null
+$physicalFile = Join-Path $physical 'physical.txt'
+$sentinel = Join-Path $external 'sentinel.txt'
+Set-Content -LiteralPath $physicalFile -Value 'physical'
+Set-Content -LiteralPath $sentinel -Value 'external'
+& icacls.exe $physicalFile /inheritance:r /grant:r "${{env:USERNAME}}:(R)" /Q | Out-Null
+if ($LASTEXITCODE -ne 0) {{ throw 'unable to prepare physical ACL' }}
+& icacls.exe $sentinel /inheritance:r /grant:r "${{env:USERNAME}}:(R)" /Q | Out-Null
+if ($LASTEXITCODE -ne 0) {{ throw 'unable to prepare sentinel ACL' }}
+$sentinelBefore = (Get-Acl -LiteralPath $sentinel).Sddl
+New-Item -ItemType Junction -Path (Join-Path $physical 'external-link') -Target $external | Out-Null
+$danglingLink = Join-Path $physical 'dangling-link'
+New-Item -ItemType Junction -Path $danglingLink -Target $danglingTarget | Out-Null
+[IO.Directory]::Delete($danglingTarget)
+Reset-DirectoryChildrenAcl -Path $root
+$result = [ordered]@{{
+    sentinel_unchanged = ((Get-Acl -LiteralPath $sentinel).Sddl -eq $sentinelBefore)
+    physical_inherits = (-not (Get-Acl -LiteralPath $physicalFile).AreAccessRulesProtected)
+    dangling_preserved = ([IO.Directory]::Exists($danglingLink) -or (Test-Path -LiteralPath $danglingLink))
+}}
+$result | ConvertTo-Json -Compress
+""",
+        encoding="utf-8",
+    )
+    completed = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+    result = json.loads(completed.stdout.strip().splitlines()[-1])
+    assert result == {
+        "sentinel_unchanged": True,
+        "physical_inherits": True,
+        "dangling_preserved": True,
+    }
 
 
 def test_docker_is_enabled_only_after_wsl_restarts_with_systemd() -> None:

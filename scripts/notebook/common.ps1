@@ -155,14 +155,110 @@ function Remove-DenyInteractiveLogonRights {
     [AlwaysOnLsaRights]::Remove($sid, @('SeDenyInteractiveLogonRight', 'SeDenyRemoteInteractiveLogonRight'))
 }
 
+function Get-DirectoryAclResetPlan {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $root = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if (-not $root.PSIsContainer) {
+        throw 'A raiz da arvore de ACL precisa ser um diretorio.'
+    }
+    if (($root.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw 'A raiz da arvore de ACL nao pode ser um reparse point.'
+    }
+
+    # icacls /T /L ainda atravessa junctions de diretorio no Windows. Primeiro
+    # indexamos somente diretorios fisicos, sem recursao do provider, e depois
+    # usamos /T apenas nas subarvores comprovadamente livres de reparse points.
+    # Assim o custo continua proporcional a subarvores, nao a um processo por
+    # arquivo, e junctions quebrados nunca precisam ser resolvidos.
+    $nodes = @{}
+    $directoryOrder = New-Object 'Collections.Generic.List[string]'
+    $pending = New-Object 'Collections.Generic.Stack[string]'
+    $pending.Push($root.FullName)
+
+    while ($pending.Count -gt 0) {
+        $directory = $pending.Pop()
+        $physicalDirectories = New-Object 'Collections.Generic.List[string]'
+        $hasDirectReparsePoint = $false
+        $childCount = 0
+
+        foreach ($child in @(Get-ChildItem -LiteralPath $directory -Force -ErrorAction Stop)) {
+            $childCount++
+            if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                $hasDirectReparsePoint = $true
+                continue
+            }
+            if ($child.PSIsContainer) {
+                $physicalDirectories.Add($child.FullName)
+                $pending.Push($child.FullName)
+            }
+        }
+
+        $nodes[$directory] = [pscustomobject]@{
+            PhysicalDirectories = $physicalDirectories
+            HasDirectReparsePoint = $hasDirectReparsePoint
+            ContainsReparsePoint = $false
+            ChildCount = $childCount
+        }
+        $directoryOrder.Add($directory)
+    }
+
+    for ($index = $directoryOrder.Count - 1; $index -ge 0; $index--) {
+        $directory = $directoryOrder[$index]
+        $node = $nodes[$directory]
+        $containsReparsePoint = $node.HasDirectReparsePoint
+        foreach ($childDirectory in $node.PhysicalDirectories) {
+            if ($nodes[$childDirectory].ContainsReparsePoint) {
+                $containsReparsePoint = $true
+                break
+            }
+        }
+        $node.ContainsReparsePoint = $containsReparsePoint
+    }
+
+    $plan = New-Object 'Collections.Generic.List[object]'
+    if ($nodes[$root.FullName].ChildCount -eq 0) {
+        return $plan
+    }
+    if (-not $nodes[$root.FullName].ContainsReparsePoint) {
+        $plan.Add([pscustomobject]@{ Target = (Join-Path $root.FullName '*'); Recursive = $true })
+        return $plan
+    }
+
+    $pending.Push($root.FullName)
+    while ($pending.Count -gt 0) {
+        $directory = $pending.Pop()
+        $node = $nodes[$directory]
+        if ($node.ChildCount -gt 0) {
+            # Sem /T: restaura todos os filhos imediatos e opera no proprio link
+            # por causa de /L, sem abrir o destino de junctions ou symlinks.
+            $plan.Add([pscustomobject]@{ Target = (Join-Path $directory '*'); Recursive = $false })
+        }
+        foreach ($childDirectory in $node.PhysicalDirectories) {
+            if ($nodes[$childDirectory].ContainsReparsePoint) {
+                $pending.Push($childDirectory)
+            } else {
+                # A subarvore foi examinada inteira e nao contem reparse point;
+                # uma unica chamada recursiva e segura e evita icacls por arquivo.
+                $plan.Add([pscustomobject]@{ Target = $childDirectory; Recursive = $true })
+            }
+        }
+    }
+    return $plan
+}
+
 function Reset-DirectoryChildrenAcl {
     param([Parameter(Mandatory = $true)][string]$Path)
-    if (-not (Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop | Select-Object -First 1)) {
-        return
+
+    foreach ($operation in @(Get-DirectoryAclResetPlan -Path $Path)) {
+        $arguments = @($operation.Target, '/reset')
+        if ($operation.Recursive) { $arguments += '/T' }
+        $arguments += @('/C', '/L', '/Q')
+        & icacls.exe @arguments | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Falha ao restaurar a heranca da arvore de diretorios em $($operation.Target)."
+        }
     }
-    $children = Join-Path $Path '*'
-    & icacls.exe $children /reset /T /C /L | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Falha ao restaurar a heranca da arvore de diretorios.' }
 }
 
 function Grant-DirectoryTreeAccess {
