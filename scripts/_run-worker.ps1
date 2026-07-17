@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('control', 'render.desktop', 'render.notebook')]
+    [ValidateSet('control', 'dispatch', 'render.desktop', 'render.notebook')]
     [string]$Queue = 'render.desktop',
 
     [ValidateSet('desktop', 'notebook')]
@@ -63,20 +63,6 @@ $workerLog = Join-Path $storage "worker-$queueLogName.log"
 $workerErrorLog = Join-Path $storage "worker-$queueLogName.err.log"
 New-Item -ItemType Directory -Force -Path $storage | Out-Null
 Set-Location $root
-
-# Only the control worker owns Celery Beat. Render workers consume one queue and
-# never schedule control-plane tasks.
-if ($Queue -eq 'control') {
-    $existingBeat = Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
-        Where-Object { $_.CommandLine -match 'celery' -and $_.CommandLine -match '\bbeat\b' }
-    if (-not $existingBeat) {
-        Start-Process -WindowStyle Hidden -FilePath $python `
-            -ArgumentList '-m', 'celery', '-A', 'app.worker.celery_app', 'beat', '-s', (Join-Path $storage 'celerybeat-schedule'), '-l', 'info' `
-            -WorkingDirectory $root `
-            -RedirectStandardOutput (Join-Path $storage 'beat.log') `
-            -RedirectStandardError (Join-Path $storage 'beat.err.log')
-    }
-}
 
 $workerArguments = @(
     '-m', 'celery',

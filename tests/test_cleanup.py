@@ -176,6 +176,10 @@ def test_celery_beat_schedule_registers_cleanup_tasks():
 
     assert schedule["cleanup-old-jobs"]["task"] == "cleanup_old_jobs"
     assert schedule["cleanup-orphan-files"]["task"] == "cleanup_orphan_files"
+    heartbeat = schedule["publish-beat-heartbeat"]
+    assert heartbeat["task"] == "publish_beat_heartbeat"
+    assert heartbeat["schedule"].total_seconds() == 20
+    assert heartbeat["options"] == {"queue": "control"}
 
 
 @pytest.mark.asyncio
@@ -251,10 +255,18 @@ async def test_generate_blocks_when_storage_is_low(client, test_db, verified_use
         assert db_user is not None
         start_credits = db_user.credits
 
+    reserve_bytes = 150 * 1024**3
+    headroom_bytes = 2 * 1024**3
+    monkeypatch.setattr(settings, "DISK_RESERVE_BYTES", reserve_bytes)
+    monkeypatch.setattr(settings, "JOB_DISK_HEADROOM_BYTES", headroom_bytes)
     monkeypatch.setattr(
         api_routes.shutil,
         "disk_usage",
-        lambda _path: SimpleNamespace(total=10 * 1024**3, used=9 * 1024**3, free=4 * 1024**3 - 1),
+        lambda _path: SimpleNamespace(
+            total=512 * 1024**3,
+            used=512 * 1024**3 - (reserve_bytes + headroom_bytes - 1),
+            free=reserve_bytes + headroom_bytes - 1,
+        ),
     )
 
     response = await client.post(

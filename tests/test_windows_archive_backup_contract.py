@@ -21,7 +21,7 @@ def script(name: str) -> str:
     return (REPO_ROOT / "scripts" / name).read_text(encoding="utf-8")
 
 
-def test_archive_uses_only_versioned_rclone_copy_to_crypt_remote_with_reserve_and_dry_run() -> None:
+def test_archive_uses_only_versioned_rclone_copy_to_crypt_remote_and_never_blocks_space_recovery() -> None:
     source = script("archive-completed-jobs.ps1")
     adapter_source = (REPO_ROOT / "app" / "services" / "job_archive.py").read_text(encoding="utf-8")
 
@@ -30,10 +30,23 @@ def test_archive_uses_only_versioned_rclone_copy_to_crypt_remote_with_reserve_an
     assert "cryptcheck" in adapter_source
     assert not re.search(r"(?i)rclone(?:\.exe)?\s+sync\b", source + adapter_source)
     assert "150GB" in source
-    assert "Get-PSDrive" in source
+    assert "Free-space reserve breached" not in source
+    assert "Get-PSDrive" not in source
     assert "SupportsShouldProcess" in source
     assert "DryRun" in source and "WhatIfPreference" in source
     assert "scripts.archive_completed_jobs" in source
+
+
+def test_archive_resolves_deployed_revision_before_git_checkout_metadata() -> None:
+    source = script("archive-completed-jobs.ps1")
+
+    deploy_marker = source.index('Join-Path $root "DEPLOY_REVISION"')
+    app_git_sha = source.index("$env:APP_GIT_SHA")
+    settings_git_sha = source.index("$env:GIT_SHA")
+    git_fallback = source.index("Get-Command git")
+
+    assert deploy_marker < app_git_sha < git_fallback
+    assert deploy_marker < settings_git_sha < git_fallback
 
 
 def test_backup_produces_custom_postgres_and_consistent_sqlite_backups() -> None:

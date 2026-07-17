@@ -5,7 +5,7 @@ import { strings } from '@/lib/strings';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
-import { fetchJobs, fetchJobStatus, cancelJob, ACTIVE_JOB_STATUSES, type JobSummary } from '@/lib/editor-api'
+import { fetchJobs, cancelJob, ACTIVE_JOB_STATUSES, type JobSummary } from '@/lib/editor-api'
 import { useAuth } from '@/contexts/AuthContext'
 import GenerateForm from '@/components/dashboard/GenerateForm'
 import TrendingPanel, { type TrendSelection } from '@/components/dashboard/TrendingPanel'
@@ -22,6 +22,7 @@ import {
   writeBackgroundRenders,
   type BackgroundRenderNotice,
 } from '@/lib/render-background'
+import { DashboardPoller } from '@/lib/dashboard-polling'
 
 export default function DashboardPage() {
   const router = useRouter()
@@ -72,40 +73,13 @@ export default function DashboardPage() {
     setBackgroundRenders(readBackgroundRenders())
   }, [])
 
-  const renderingNoticeKey = useMemo(() => backgroundRenders
-    .filter((notice) => notice.status === 'rendering')
-    .map((notice) => notice.jobId)
-    .sort()
-    .join('|'), [backgroundRenders])
-
   useEffect(() => {
-    if (!renderingNoticeKey) return
-    let cancelled = false
-    const jobIds = renderingNoticeKey.split('|')
-
-    const refreshRenderNotices = async () => {
-      const statuses = (await Promise.all(jobIds.map(async (jobId) => {
-        try {
-          return await fetchJobStatus(jobId)
-        } catch {
-          return null
-        }
-      }))).filter((status): status is Awaited<ReturnType<typeof fetchJobStatus>> => status !== null)
-      if (cancelled) return
-      setBackgroundRenders((current) => {
-        const reconciled = reconcileBackgroundRenders(current, statuses)
-        writeBackgroundRenders(reconciled)
-        return reconciled
-      })
-    }
-
-    void refreshRenderNotices()
-    const timer = window.setInterval(() => void refreshRenderNotices(), 4000)
-    return () => {
-      cancelled = true
-      window.clearInterval(timer)
-    }
-  }, [renderingNoticeKey])
+    setBackgroundRenders((current) => {
+      const reconciled = reconcileBackgroundRenders(current, jobs)
+      writeBackgroundRenders(reconciled)
+      return reconciled
+    })
+  }, [jobs])
 
   // ── Grid reativa: enquanto houver job ativo, re-busca a lista com backoff.
   // O efeito só liga/desliga quando a "atividade" muda (não a cada poll), então o
@@ -117,14 +91,11 @@ export default function DashboardPage() {
   useEffect(() => {
     if (!hasActiveJobs) return
     let cancelled = false
-    let delay = 4000
-    let timer: ReturnType<typeof setTimeout>
 
     const tick = async () => {
       try {
         const fresh = await fetchJobs()
         if (cancelled) return
-        delay = 4000
         const before = new Map(jobsRef.current.map((j) => [j.job_id, j.status]))
         for (const j of fresh) {
           const prev = before.get(j.job_id)
@@ -138,14 +109,25 @@ export default function DashboardPage() {
         }
         setJobs(fresh)
       } catch {
-        // Blip de rede: não zera a grid; só espaça o próximo poll.
-        if (!cancelled) delay = Math.min(delay * 2, 20000)
+        // Blip de rede: não zera a grid; o próximo poll tenta novamente.
       }
-      if (!cancelled) timer = setTimeout(tick, delay)
     }
 
-    timer = setTimeout(tick, delay)
-    return () => { cancelled = true; clearTimeout(timer) }
+    const poller = new DashboardPoller({
+      poll: tick,
+      visible: document.visibilityState !== 'hidden',
+    })
+    const handleVisibilityChange = () => {
+      poller.setVisible(document.visibilityState !== 'hidden')
+    }
+
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+    poller.start()
+    return () => {
+      cancelled = true
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
+      poller.dispose()
+    }
   }, [hasActiveJobs, refreshUser, toastSuccess, toastError])
 
   const handleCancel = useCallback(async (jobId: string) => {

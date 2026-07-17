@@ -17,6 +17,37 @@ $logPath = Join-Path $runtimeRoot 'backend.log'
 New-Item -ItemType Directory -Path $runtimeRoot -Force | Out-Null
 $env:ENVIRONMENT = 'production'
 Set-Location $root
+
+function Get-BoundedIntegerSetting {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][int]$Default,
+        [Parameter(Mandatory = $true)][int]$Minimum,
+        [Parameter(Mandatory = $true)][int]$Maximum
+    )
+    $raw = [Environment]::GetEnvironmentVariable($Name, 'Process')
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $Default }
+    $parsed = 0
+    if (-not [int]::TryParse($raw, [ref]$parsed) -or $parsed -lt $Minimum -or $parsed -gt $Maximum) {
+        throw "$Name precisa ser um inteiro entre $Minimum e $Maximum."
+    }
+    return $parsed
+}
+
+# Um processo permanece deliberado: locks de credito e metricas ainda sao
+# process-local. O event loop assíncrono suporta a concorrencia web, enquanto os
+# limites abaixo protegem o notebook contra rajadas e filas TCP sem teto.
+$limitConcurrency = Get-BoundedIntegerSetting -Name 'API_LIMIT_CONCURRENCY' -Default 160 -Minimum 100 -Maximum 512
+$backlog = Get-BoundedIntegerSetting -Name 'API_BACKLOG' -Default 256 -Minimum 128 -Maximum 2048
+$keepAlive = Get-BoundedIntegerSetting -Name 'API_KEEP_ALIVE_SECONDS' -Default 5 -Minimum 1 -Maximum 30
+$uvicornArguments = @(
+    '-m', 'uvicorn', 'app.main:app', '--no-access-log',
+    '--host', '127.0.0.1', '--port', '8005',
+    '--workers', '1',
+    '--limit-concurrency', "$limitConcurrency",
+    '--backlog', "$backlog",
+    '--timeout-keep-alive', "$keepAlive"
+)
 while ($true) {
     # Uvicorn emits normal startup messages on stderr. Windows PowerShell 5.1
     # turns those lines into NativeCommandError records and the service runner
@@ -25,7 +56,7 @@ while ($true) {
     $previousErrorActionPreference = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
-        & .\.venv312\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8005 --no-access-log *>&1 | Out-File -Append -Encoding utf8 $logPath
+        & .\.venv312\Scripts\python.exe @uvicornArguments *>&1 | Out-File -Append -Encoding utf8 $logPath
     }
     finally {
         $ErrorActionPreference = $previousErrorActionPreference

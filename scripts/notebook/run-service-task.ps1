@@ -1,15 +1,14 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('Data', 'Clipia-API', 'Clipia-Control', 'Clipia-RenderNotebook', 'Clipia-Frontend', 'Traco-Stack', 'StatusPage', 'Ops-Companion', 'Cloudflared', 'Archive', 'Backup', 'RestoreDrill')]
+    [ValidateSet('Data', 'Clipia-API', 'Clipia-Control', 'Clipia-Dispatch', 'Clipia-Beat', 'Clipia-RenderNotebook', 'Clipia-Frontend', 'Traco-Stack', 'StatusPage', 'Ops-Companion', 'Cloudflared', 'Archive', 'Backup', 'RestoreDrill')]
     [string]$TaskName,
     [Parameter(Mandatory = $true)][string]$SecretsPath
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'common.ps1')
-$repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
-$resolvedSecrets = Assert-SecretsOutsideRepository -SecretsPath $SecretsPath -RepositoryRoots @($repo)
-$config = Import-PowerShellDataFile -LiteralPath $resolvedSecrets
+$unvalidatedSecrets = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $SecretsPath).Path)
+$config = Import-PowerShellDataFile -LiteralPath $unvalidatedSecrets
 
 function Set-EnvironmentMap {
     param([hashtable]$Map, [string[]]$Keys)
@@ -59,7 +58,108 @@ function Get-CurrentEnvironmentValue {
 $clipiaRoot = [string](Get-RequiredConfigValue -Config $config -Name 'ClipiaRoot')
 $tracoRoot = [string](Get-RequiredConfigValue -Config $config -Name 'TracoRoot')
 $statusRoot = [string](Get-RequiredConfigValue -Config $config -Name 'StatusPageRoot')
+$runtimeDataRoot = [string](Get-RequiredConfigValue -Config $config -Name 'RuntimeDataRoot')
+$resolvedSecrets = Assert-SecretsOutsideRepository -SecretsPath $unvalidatedSecrets `
+    -RepositoryRoots @($clipiaRoot, $tracoRoot, $statusRoot)
+$servicesRoot = Split-Path -Parent ([IO.Path]::GetFullPath($clipiaRoot))
+foreach ($configuredRoot in @($clipiaRoot, $tracoRoot, $statusRoot)) {
+    [void](Assert-PathWithin -Path $configuredRoot -Root $servicesRoot -Label 'service code root')
+}
 $distro = if ($config.DistroName) { [string]$config.DistroName } else { 'ClipiaServices' }
+
+function Assert-LiveReleaseTransactionLease {
+    param(
+        [Parameter(Mandatory = $true)][string]$ServicesRoot,
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('Clipia', 'StatusPage', 'Traco')]
+        [string]$ExpectedScope
+    )
+
+    $leasePath = Join-Path ([IO.Path]::GetFullPath($ServicesRoot)) '.always-on-release-transaction.json'
+    if (-not (Test-Path -LiteralPath $leasePath -PathType Leaf)) {
+        throw "Publicacao $ExpectedScope interrompida sem lease de transacao; use o entrypoint estavel de rollback."
+    }
+    $leaseItem = Get-Item -LiteralPath $leasePath -Force
+    if ($leaseItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'Lease de publicacao invalido: reparse point recusado.'
+    }
+    try {
+        $lease = Get-Content -LiteralPath $leasePath -Raw | ConvertFrom-Json
+        $leasePid = [int]$lease.pid
+        $leaseStart = [DateTimeOffset]::Parse(
+            [string]$lease.process_started_at_utc,
+            [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::AssumeUniversal
+        ).ToUniversalTime()
+        $leaseCreated = [DateTimeOffset]::Parse(
+            [string]$lease.created_at_utc,
+            [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::AssumeUniversal
+        ).ToUniversalTime()
+    }
+    catch {
+        throw 'Lease de publicacao invalido ou incompleto.'
+    }
+    if ([int]$lease.schema_version -ne 1 -or $leasePid -lt 1 -or
+        [string]$lease.scope -ne $ExpectedScope -or
+        [string]::IsNullOrWhiteSpace([string]$lease.transaction_id)) {
+        throw "Lease de publicacao nao pertence ao escopo $ExpectedScope."
+    }
+    $now = [DateTimeOffset]::UtcNow
+    $leaseAge = ($now - $leaseCreated).TotalMinutes
+    $fileAge = ($now - [DateTimeOffset]$leaseItem.LastWriteTimeUtc).TotalMinutes
+    if ($leaseAge -lt -1 -or $fileAge -lt -1 -or $leaseAge -gt 30 -or $fileAge -gt 30) {
+        throw 'Lease de publicacao expirado; o runtime permanece bloqueado para rollback seguro.'
+    }
+    try { $leaseProcess = Get-Process -Id $leasePid -ErrorAction Stop }
+    catch { throw 'Processo dono do lease de publicacao nao esta ativo.' }
+    try {
+        $actualStart = $leaseProcess.StartTime.ToUniversalTime()
+    }
+    catch { throw 'Nao foi possivel validar o processo dono do lease de publicacao.' }
+    if ([Math]::Abs(($actualStart - $leaseStart.UtcDateTime).TotalSeconds) -gt 1) {
+        throw 'PID do lease foi reutilizado; o runtime permanece bloqueado.'
+    }
+}
+
+# O publicador conserva este junction enquanto a troca ainda nao foi confirmada.
+# Em reboot/crash, iniciar o candidate antes de concluir ou reverter a transacao
+# apagaria a fronteira de seguranca do rollback.
+$interruptedReleaseLink = "$clipiaRoot.codex-previous"
+$clipiaRuntimeTasks = @(
+    'Clipia-API', 'Clipia-Control', 'Clipia-Dispatch', 'Clipia-Beat', 'Clipia-RenderNotebook',
+    'Clipia-Frontend', 'Ops-Companion'
+)
+if ($TaskName -in $clipiaRuntimeTasks -and (Test-Path -LiteralPath $interruptedReleaseLink)) {
+    Assert-LiveReleaseTransactionLease -ServicesRoot $servicesRoot -ExpectedScope Clipia
+}
+$secondaryReleaseGuards = [ordered]@{
+    'StatusPage' = [pscustomobject]@{ Root = $statusRoot; Scope = 'StatusPage' }
+    'Traco-Stack' = [pscustomobject]@{ Root = $tracoRoot; Scope = 'Traco' }
+}
+if ($secondaryReleaseGuards.Contains($TaskName)) {
+    $guard = $secondaryReleaseGuards[$TaskName]
+    if (Test-Path -LiteralPath "$($guard.Root).codex-previous") {
+        Assert-LiveReleaseTransactionLease -ServicesRoot $servicesRoot -ExpectedScope ([string]$guard.Scope)
+    }
+}
+
+function Set-ClipiaReleaseProvenance {
+    $revisionPath = Join-Path $clipiaRoot 'DEPLOY_REVISION'
+    if (Test-Path -LiteralPath $revisionPath -PathType Leaf) {
+        $revision = (Get-Content -LiteralPath $revisionPath -Raw).Trim()
+        if ($revision -match '^[0-9a-f]{7,40}$') { $env:GIT_SHA = $revision }
+    }
+    $manifestPath = Join-Path $clipiaRoot 'RELEASE-MANIFEST.json'
+    if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+        try {
+            $createdAt = [string]((Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json).created_at)
+            if (-not [string]::IsNullOrWhiteSpace($createdAt)) { $env:DEPLOYED_AT = $createdAt }
+        }
+        catch { throw 'Release manifest is invalid.' }
+    }
+}
+Set-ClipiaReleaseProvenance
 
 switch ($TaskName) {
     'Data' {
@@ -79,6 +179,16 @@ switch ($TaskName) {
         Set-TaskEnvironment
         & (Join-Path $clipiaRoot 'scripts\_run-worker.ps1') -Queue control -ExecutionTarget notebook -Concurrency 1 -PriorityClass BelowNormal
     }
+    'Clipia-Dispatch' {
+        Set-ClipiaEnvironment
+        Set-TaskEnvironment
+        & (Join-Path $clipiaRoot 'scripts\_run-worker.ps1') -Queue dispatch -ExecutionTarget notebook -Concurrency 1 -PriorityClass BelowNormal
+    }
+    'Clipia-Beat' {
+        Set-ClipiaEnvironment
+        Set-TaskEnvironment
+        & (Join-Path $clipiaRoot 'scripts\_run-beat.ps1') -Root $clipiaRoot
+    }
     'Clipia-RenderNotebook' {
         Set-ClipiaEnvironment
         Set-TaskEnvironment
@@ -95,6 +205,28 @@ switch ($TaskName) {
             'NEXT_PUBLIC_BASE_PATH', 'NEXT_PUBLIC_ENGINE_URL', 'NEXT_PUBLIC_MOCK', 'NODE_ENV'
         )
         Set-TaskEnvironment
+        # Todo estado mutavel do Traco vive fora da release. Sem estes defaults,
+        # Next/engine tentariam criar .tu-data dentro do codigo somente leitura.
+        $tracoStateRoot = Join-Path $runtimeDataRoot 'traco'
+        $tracoStateDefaults = [ordered]@{
+            TU_WAITLIST_DIR = Join-Path $tracoStateRoot 'waitlist'
+            TU_FEEDBACK_DIR = Join-Path $tracoStateRoot 'feedback'
+            TU_EVENTS_DIR = Join-Path $tracoStateRoot 'events-web'
+            TU_EVENTS_PATH = Join-Path $tracoStateRoot 'events-engine\events.jsonl'
+        }
+        foreach ($entry in $tracoStateDefaults.GetEnumerator()) {
+            if ([string]::IsNullOrWhiteSpace((Get-CurrentEnvironmentValue -Name $entry.Key))) {
+                Set-Item -Path "env:$($entry.Key)" -Value ([string]$entry.Value)
+            }
+        }
+        foreach ($directory in @(
+            $env:TU_WAITLIST_DIR,
+            $env:TU_FEEDBACK_DIR,
+            $env:TU_EVENTS_DIR,
+            (Split-Path -Parent $env:TU_EVENTS_PATH)
+        )) {
+            New-Item -ItemType Directory -Path $directory -Force | Out-Null
+        }
         $dockerEnv = [string](Get-RequiredConfigValue -Config $config -Name 'DockerEnvPath')
         $env:DATABASE_URL = [string](Get-RequiredConfigValue -Config $config.Environment -Name 'TRACO_WEB_DATABASE_URL')
         while ($true) {

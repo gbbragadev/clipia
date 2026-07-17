@@ -126,6 +126,132 @@ O gate de corte exige ainda login Clipia, consulta real do Traco, alertas
 interno/externo, `/kindle` publico em 404, reserva de 150 GiB, reboot sem login e
 uso simultaneo do Windows por outra conta.
 
+## Publicacao atomica e rollback
+
+Producao nunca aponta para um checkout sendo alterado. O entrypoint do
+publicador deve ser uma copia versionada fora de `C:\Services\clipia` (por
+exemplo `C:\ProgramData\ClipiaAlwaysOn\data\ops\release`) ou, durante o primeiro
+bootstrap, o checkout de infraestrutura que originou o ZIP. Nao invoque o
+publicador novo a partir do candidato ainda nao validado.
+
+O publicador usa o mutex global `ClipiaAlwaysOn.ReleaseTransaction`, valida o
+manifesto e todos os hashes, rejeita reparse points e estado privado em qualquer
+nivel, e faz preflight de todas as tarefas antes de migrar ou parar processos.
+`Archive`, `Backup`, `RestoreDrill` e `RecoverData` precisam estar ociosas. O
+arquivo privado e importado apenas para uma allowlist de variaveis da migracao e
+nao e escrito em log.
+
+```powershell
+$revision = (git rev-parse HEAD).Trim()
+git archive --format=zip --add-virtual-file="SOURCE_REVISION:$revision" `
+  --output "$env:TEMP\clipia-$revision.zip" HEAD
+
+# No notebook, em PowerShell elevado de uma conta administrativa autorizada.
+# As tarefas reiniciadas pelo publicador continuam sob a conta de servico.
+$publisher = 'C:\ProgramData\ClipiaAlwaysOn\data\ops\release'
+$private = 'C:\ProgramData\ClipiaAlwaysOn\secrets\always-on.psd1'
+$candidate = & "$publisher\prepare-release.ps1" `
+  -SourceArchive "$env:TEMP\clipia-$revision.zip" -Revision $revision
+& "$publisher\publish-release.ps1" -CandidateRoot $candidate -SecretsPath $private
+
+# Somente na primeira conversao de uma release legada sem DEPLOY_REVISION,
+# depois de backup verificado e smoke verde do alvo atual:
+& "$publisher\publish-release.ps1" -CandidateRoot $candidate -SecretsPath $private `
+  -AllowUnverifiedCurrentRelease -Confirm:$false
+
+# Rollback operacional explicito, se necessario:
+& "$publisher\rollback-release.ps1" `
+  -TargetRelease 'C:\Services\releases\clipia-AAAAmmdd-HHmmss-fff-abcdef0' `
+  -Confirm:$false
+
+# Emergencia exclusiva do primeiro corte legado: o alvo precisa ser exatamente
+# o apontado por C:\Services\clipia.codex-previous e nao pode ter PUBLISHED.json.
+& "$publisher\rollback-release.ps1" `
+  -TargetRelease 'C:\Services\releases\clipia-LEGADO' `
+  -AllowUnverifiedPreviousRelease -Confirm:$false
+```
+
+O corte para somente depois de confirmar API, frontend, Ops Companion na porta
+8090, Celery Beat, worker `Clipia-Dispatch` e `git_sha` do `/health/deep` igual a
+`DEPLOY_REVISION`. Se
+qualquer smoke falhar, API, workers, Beat, frontend e companion param e o
+junction volta ao alvo existente na entrada da transacao; no primeiro deploy,
+volta ao estado sem junction. Um `PUBLISHED.json` so nasce depois desses gates.
+`-AllowUnverifiedCurrentRelease` existe apenas para o primeiro corte do legado:
+o rollback automatico volta ao alvo de entrada e exige health verde, mas nao pode
+provar um `git_sha` que essa release antiga nunca publicou. Depois do primeiro
+corte bem-sucedido, o switch nao deve ser usado novamente.
+
+As migracoes PostgreSQL sao **forward-only** durante o corte: o rollback de
+aplicacao nao executa `alembic downgrade`, pois um downgrade automatico pode
+apagar dados. Toda migration publicada precisa manter a release anterior
+compativel com o schema expandido e passar upgrade + smoke da release anterior
+em uma restauracao isolada antes do corte. Mudancas destrutivas ficam para uma
+release posterior, somente depois de remover todos os leitores antigos.
+
+Mantenha tres releases completos. A poda protege o ativo e o anterior e remove
+somente diretorios com `PUBLISHED.json` valido; candidatos incompletos ou
+adulterados ficam em quarentena para revisao. Nunca copie build por cima do
+junction ativo, inclua `.env`, cookies ou `.git` no artefato, nem rode
+`npm build` no diretorio servido.
+
+## Gate de 100 usuarios simultaneos
+
+O alvo desta maquina e **100 sessoes interativas simultaneas**, navegando,
+autenticando, consultando o Traco e acompanhando jobs. Ele nao significa 100
+renders simultaneos nem 100 downloads/streams de MP4 pela internet residencial:
+renders continuam serializados por worker e midia quente precisa de object
+storage/CDN para essa segunda garantia.
+
+Guardrails instalados:
+
+- API Clipia: um processo async, concorrencia 160, backlog 256 e keep-alive 5 s.
+- PostgreSQL Clipia: pool maximo de 20 conexoes por API, timeout de 5 s.
+- Dashboard: poll a cada 8-10 s com jitter; aba oculta a cada 20 s; Redis em
+  pipeline e snapshot global da fila por 2 s.
+- Redis: AOF `everysec`, teto de 768 MB e `noeviction`; visibilidade Celery de
+  1.800 s, acima da tarefa mais longa.
+- Dispatch: HTTP persiste debito + outbox e responde sem aguardar WoL; o worker
+  dedicado `dispatch` coalesce ate 100 pendencias em um unico ciclo de wake ou
+  fallback, enquanto `control` e Beat permanecem livres.
+- Traço: engine limitada a 64 requests, backlog 128 e pool web de 10 conexoes.
+
+Primeiro rode um ensaio curto, somente leitura, a partir de outra maquina. Em
+seguida rode o gate formal de 60 s de rampa e 10 min de sustentacao. O processo
+sai com codigo 1 se erro for >=1%, p95 passar de 750 ms ou p99 de 1.500 ms:
+
+```powershell
+python scripts\load_test_readonly.py `
+  --target landing=https://clipia.com.br/ `
+  --target health=https://clipia.com.br/health `
+  --users 20 --ramp-seconds 10 --hold-seconds 30 --think-seconds 8
+
+python scripts\load_test_readonly.py `
+  --target landing=https://clipia.com.br/ `
+  --target health=https://clipia.com.br/health `
+  --users 100 --ramp-seconds 60 --hold-seconds 600 --think-seconds 8
+
+# Smoke autenticado de uma identidade, separado para nao enviar token a outros origins.
+$env:CLIPIA_LOAD_BEARER = '<token temporario da conta de carga>'
+python scripts\load_test_readonly.py `
+  --target jobs=https://clipia.com.br/api/v1/jobs `
+  --bearer-env CLIPIA_LOAD_BEARER `
+  --users 20 --ramp-seconds 10 --hold-seconds 30 --think-seconds 8
+Remove-Item Env:CLIPIA_LOAD_BEARER
+
+# Gate formal: arquivo privado, fora do repo, com um bearer por linha.
+python scripts\load_test_readonly.py `
+  --target jobs=https://clipia.com.br/api/v1/jobs `
+  --bearer-file C:\ProgramData\ClipiaAlwaysOn\secrets\load-test-tokens.txt `
+  --users 100 --ramp-seconds 60 --hold-seconds 600 --think-seconds 8
+```
+
+Durante o gate, registre CPU, RAM, disco, conexoes do pool, memoria Redis e
+latencia do deep-health. Cada alvo precisa passar os limites individualmente.
+A aprovacao exige tambem 100 tokens/identidades no gate autenticado, Windows
+utilizavel por outra conta, nenhum restart do watchdog e nenhum job/debito
+criado pelo harness.
+
 ## Recuperacao real de desastre
 
 `RestoreDrill` nunca altera os bancos ativos. Para recuperar producao, primeiro

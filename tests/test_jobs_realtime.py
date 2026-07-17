@@ -6,14 +6,27 @@ o "completed" estale do pipeline original e o editor liberava o download da vers
 pre-edicao.
 """
 
-from unittest.mock import ANY
+import importlib
 
 import pytest
+from sqlalchemy import select
+
+from app.config import settings
+from app.db.models import Job, JobDispatch
+from app.worker import tasks as worker_tasks
+from app.worker.execution_routing import notebook_fallback_routing_dependencies
 
 
 @pytest.mark.asyncio
 async def test_render_marks_redis_rendering_before_worker_starts(
-    client, app, job_factory, verified_user, auth_headers, storage_dir
+    client,
+    app,
+    job_factory,
+    verified_user,
+    auth_headers,
+    storage_dir,
+    test_db,
+    monkeypatch,
 ):
     job = await job_factory(status="completed")
     fake_redis = app.state.fake_redis
@@ -29,7 +42,36 @@ async def test_render_marks_redis_rendering_before_worker_starts(
         "POST /render deve marcar 'rendering' sincronamente; sem isso o poll do editor "
         "le 'completed' estale e libera o download da versao pre-edicao."
     )
-    app.state.rerender_task.delay.assert_called_once_with(str(job.id), ANY)
+    async with test_db["session_factory"]() as session:
+        dispatch = (
+            await session.execute(
+                select(JobDispatch).where(JobDispatch.job_id == job.id, JobDispatch.kind == "rerender")
+            )
+        ).scalar_one()
+        persisted_job = await session.get(Job, job.id)
+        assert dispatch.state == "pending"
+        assert persisted_job is not None and persisted_job.rerender_state == "debited"
+
+    # The HTTP request only commits debit+outbox.  Exercise the background
+    # publisher seam separately and prove its durable marker and broker call.
+    app.state.rerender_task.apply_async.assert_not_called()
+    db_engine_module = importlib.import_module("app.db.engine")
+    monkeypatch.setattr(db_engine_module, "worker_session", test_db["session_factory"])
+    publish = await worker_tasks._publish_job_dispatch_async(
+        dispatch.id,
+        routing=notebook_fallback_routing_dependencies(settings),
+    )
+    assert publish["outcome"] == "published"
+    call = app.state.rerender_task.apply_async.call_args
+    assert call.kwargs["args"][:3] == (str(job.id), str(dispatch.operation_id), str(dispatch.id))
+    assert call.kwargs["args"][3] == call.kwargs["task_id"]
+
+    async with test_db["session_factory"]() as session:
+        published_dispatch = await session.get(JobDispatch, dispatch.id)
+        published_job = await session.get(Job, job.id)
+    assert published_dispatch is not None and published_dispatch.state == "published"
+    assert published_job is not None and published_job.rerender_state == "dispatched"
+    assert published_job.rerender_dispatched_at is not None
 
     status = await client.get(f"/api/v1/jobs/{job.id}/status", headers=auth_headers(verified_user))
     assert status.status_code == 200

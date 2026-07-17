@@ -27,8 +27,10 @@ from app.templates import get_template
 from app.utils.files import bytes_to_gb, cleanup_job_dir, get_job_dir, get_output_dir, remove_path
 from app.worker.celery_app import celery_app
 from app.worker.execution_routing import (
+    DISPATCH_QUEUE,
     ExecutionTarget,
     build_execution_routing_dependencies,
+    choose_execution_target_coalesced,
     execution_queue,
 )
 from app.worker.notebook_admission import enforce_notebook_render_admission
@@ -48,6 +50,20 @@ for index = 2, #ARGV, 2 do
 end
 return 1
 """
+
+
+@celery_app.task(name="publish_beat_heartbeat", ignore_result=True)
+def publish_beat_heartbeat() -> None:
+    """Prove that Beat scheduled and the control worker consumed a task."""
+    payload = {
+        "target": "notebook",
+        "role": "scheduler",
+        "queue": settings.CONTROL_QUEUE,
+        "revision": settings.GIT_SHA,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    _redis.set(settings.BEAT_HEARTBEAT_KEY, json.dumps(payload), ex=settings.BEAT_HEARTBEAT_TTL_SECONDS)
+
 
 _GENERATION_COMPLETED_LUA = """
 local current = redis.call('HGET', KEYS[1], 'rerender_operation_id')
@@ -938,6 +954,181 @@ def _send_job_dispatch_message(dispatch, *, task_id: str) -> None:
     raise ValueError(f"unsupported dispatch kind: {dispatch.kind}")
 
 
+def _mirror_dispatch_accepted(dispatch) -> None:
+    """Mirror broker acceptance for the UI; SQL remains the durable authority."""
+    accepted_at = datetime.now(timezone.utc).isoformat()
+    job_id = str(dispatch.job_id)
+    if dispatch.kind == "generation":
+        mapping = {
+            "generation_broker_accepted_at": accepted_at,
+            "generation_broker_state": "accepted",
+        }
+    elif dispatch.kind == "rerender":
+        mapping = {
+            "rerender_broker_accepted_at": accepted_at,
+            "rerender_broker_accepted_operation_id": str(dispatch.operation_id),
+            "rerender_broker_state": "accepted",
+        }
+    else:
+        return
+    try:
+        _redis.hset(f"job:{job_id}", mapping=mapping)
+    except Exception:  # noqa: BLE001 - the SQL outbox is authoritative
+        logger.critical(
+            "Falha ao espelhar aceite do broker no Redis dispatch=%s job=%s",
+            dispatch.id,
+            job_id,
+            exc_info=True,
+        )
+
+
+async def _publish_job_dispatch_async(
+    dispatch_id: uuid.UUID,
+    *,
+    routing=None,
+    execution_target: ExecutionTarget | None = None,
+) -> dict[str, str]:
+    """Route and publish one durable row outside the HTTP request lifecycle."""
+    from app.db.engine import worker_session as async_session
+    from app.db.models import JobDispatch
+    from app.services.dispatch_outbox import publish_dispatch
+    from app.services.job_operations import mark_generation_dispatched, mark_rerender_dispatched
+
+    async with async_session() as session:
+        dispatch = await session.get(JobDispatch, dispatch_id)
+        if dispatch is None:
+            return {"dispatch_id": str(dispatch_id), "outcome": "missing"}
+
+        outcome = await publish_dispatch(
+            session,
+            dispatch_id,
+            send=_send_job_dispatch_message,
+            routing=routing or build_execution_routing_dependencies(_redis, settings),
+            execution_target=execution_target,
+        )
+        refreshed = await session.get(JobDispatch, dispatch_id, populate_existing=True)
+        if refreshed is not None and outcome == "published":
+            _mirror_dispatch_accepted(refreshed)
+        if refreshed is not None and outcome in {"published", "claimed"}:
+            if refreshed.kind == "generation":
+                await mark_generation_dispatched(session, refreshed.job_id)
+            elif refreshed.kind == "rerender":
+                await mark_rerender_dispatched(session, refreshed.job_id, refreshed.operation_id)
+            await session.commit()
+
+        return {"dispatch_id": str(dispatch_id), "outcome": outcome}
+
+
+async def _publish_pending_job_dispatches_async(
+    trigger_dispatch_id: uuid.UUID,
+    *,
+    routing=None,
+    batch_limit: int = 100,
+) -> dict[str, str | int | None]:
+    """Route one burst once, then publish every currently pending outbox row.
+
+    Per-dispatch kick messages remain the lossless notification mechanism. The
+    first consumer drains the whole burst; later kicks are cheap no-ops. A
+    revision-scoped Redis decision also covers rows arriving while WoL waits.
+    """
+    from sqlalchemy import or_, select
+
+    from app.db.engine import worker_session as async_session
+    from app.db.models import JobDispatch
+
+    if batch_limit < 1:
+        raise ValueError("dispatch batch limit must be positive")
+    routing = routing or build_execution_routing_dependencies(_redis, settings)
+    now = datetime.now(timezone.utc)
+    eligible = (
+        JobDispatch.state == "pending",
+        JobDispatch.published_at.is_(None),
+        JobDispatch.claimed_at.is_(None),
+        or_(
+            JobDispatch.publisher_lease_until.is_(None),
+            JobDispatch.publisher_lease_until <= now,
+        ),
+        or_(JobDispatch.last_error.is_(None), ~JobDispatch.last_error.like("send_failed:%")),
+    )
+
+    async with async_session() as discovery:
+        trigger = await discovery.get(JobDispatch, trigger_dispatch_id)
+        if trigger is None:
+            return {"dispatch_id": str(trigger_dispatch_id), "outcome": "missing", "published": 0}
+        targetless_id = await discovery.scalar(
+            select(JobDispatch.id).where(*eligible, JobDispatch.execution_target.is_(None)).limit(1)
+        )
+
+    shared_target: ExecutionTarget | None = None
+    if targetless_id is not None:
+        shared_target = await asyncio.to_thread(choose_execution_target_coalesced, routing)
+
+    # Re-scan after the bounded WoL cycle so rows created during the wait join
+    # this same decision instead of starting a second 180-second cycle.
+    async with async_session() as discovery:
+        candidate_ids = list(
+            (
+                await discovery.scalars(
+                    select(JobDispatch.id)
+                    .where(*eligible)
+                    .order_by(JobDispatch.created_at, JobDispatch.id)
+                    .limit(batch_limit)
+                )
+            ).all()
+        )
+
+    trigger_outcome: str | None = None
+    published = 0
+    for dispatch_id in candidate_ids:
+        try:
+            result = await _publish_job_dispatch_async(
+                dispatch_id,
+                routing=routing,
+                execution_target=shared_target,
+            )
+        except Exception:  # noqa: BLE001 - one ambiguous row must not strand the rest of the burst
+            logger.exception("Falha ao publicar dispatch em lote id=%s", dispatch_id)
+            if dispatch_id == trigger_dispatch_id:
+                trigger_outcome = "error"
+            continue
+        outcome = result["outcome"]
+        if outcome == "published":
+            published += 1
+        if dispatch_id == trigger_dispatch_id:
+            trigger_outcome = outcome
+
+    if trigger_outcome is None:
+        async with async_session() as verification:
+            trigger = await verification.get(JobDispatch, trigger_dispatch_id)
+            if trigger is None:
+                trigger_outcome = "missing"
+            elif trigger.claimed_at is not None:
+                trigger_outcome = "claimed"
+            elif trigger.published_at is not None:
+                trigger_outcome = "published"
+            elif trigger.state == "cancelled":
+                trigger_outcome = "cancelled"
+            elif (trigger.last_error or "").startswith("send_failed:"):
+                trigger_outcome = "send_failed"
+            else:
+                trigger_outcome = "busy"
+
+    async with async_session() as continuation:
+        next_dispatch_id = await continuation.scalar(
+            select(JobDispatch.id)
+            .where(*eligible, JobDispatch.id.not_in(candidate_ids))
+            .order_by(JobDispatch.created_at, JobDispatch.id)
+            .limit(1)
+        )
+
+    return {
+        "dispatch_id": str(trigger_dispatch_id),
+        "outcome": trigger_outcome,
+        "published": published,
+        "next_dispatch_id": str(next_dispatch_id) if next_dispatch_id is not None else None,
+    }
+
+
 async def _cleanup_old_jobs_async() -> dict[str, int]:
     from sqlalchemy import select
 
@@ -1159,20 +1350,39 @@ async def _reconcile_undispatched_job_operations_async() -> dict[str, int]:
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(hours=ORPHAN_QUEUED_CUTOFF_HOURS)
     retry_cutoff = now - timedelta(minutes=5)
+    routing = build_execution_routing_dependencies(_redis, settings)
+    due_predicates = (
+        JobDispatch.state.in_({"pending", "published"}),
+        JobDispatch.claimed_at.is_(None),
+        or_(
+            JobDispatch.last_error.like("send_failed:%"),
+            JobDispatch.last_attempt_at <= retry_cutoff,
+            (JobDispatch.last_attempt_at.is_(None) & (JobDispatch.created_at <= retry_cutoff)),
+        ),
+    )
+    # Discover without holding a session while the shared WoL cycle waits.
+    async with async_session() as discovery:
+        targetless_due = await discovery.scalar(
+            select(JobDispatch.id)
+            .where(
+                *due_predicates,
+                JobDispatch.execution_target.is_(None),
+                or_(JobDispatch.last_error.is_(None), ~JobDispatch.last_error.like("send_failed:%")),
+            )
+            .limit(1)
+        )
+    shared_target: ExecutionTarget | None = None
+    if targetless_due is not None:
+        shared_target = await asyncio.to_thread(choose_execution_target_coalesced, routing)
+
+    reconcile_again = False
     async with async_session() as session:
         dispatch_result = await session.execute(
-            select(JobDispatch).where(
-                JobDispatch.state.in_({"pending", "published"}),
-                JobDispatch.claimed_at.is_(None),
-                or_(
-                    JobDispatch.last_error.like("send_failed:%"),
-                    JobDispatch.last_attempt_at <= retry_cutoff,
-                    (JobDispatch.last_attempt_at.is_(None) & (JobDispatch.created_at <= retry_cutoff)),
-                ),
-            )
+            select(JobDispatch).where(*due_predicates).order_by(JobDispatch.created_at, JobDispatch.id).limit(100)
         )
         for pending_dispatch in dispatch_result.scalars().all():
             if (pending_dispatch.last_error or "").startswith("send_failed:"):
+                cleanup_generation = False
                 if pending_dispatch.kind == "generation":
                     terminalized = await refund_generation(
                         session,
@@ -1183,6 +1393,7 @@ async def _reconcile_undispatched_job_operations_async() -> dict[str, int]:
                     )
                     if terminalized:
                         counts["dispatch_generation_refunded"] += 1
+                        cleanup_generation = True
                 else:
                     terminalized = await refund_rerender(
                         session,
@@ -1193,6 +1404,8 @@ async def _reconcile_undispatched_job_operations_async() -> dict[str, int]:
                     if terminalized:
                         counts["dispatch_rerender_refunded"] += 1
                 await session.commit()
+                if cleanup_generation:
+                    cleanup_job_dir(str(pending_dispatch.job_id))
                 continue
             dispatch_created_at = pending_dispatch.created_at
             if dispatch_created_at.tzinfo is None:
@@ -1219,12 +1432,18 @@ async def _reconcile_undispatched_job_operations_async() -> dict[str, int]:
                         counts["dispatch_rerender_refunded"] += 1
                 await session.commit()
                 continue
+            # A row that arrived after discovery keeps its durable kick and is
+            # left untouched; never enter a 180-second wait with this DB
+            # session open.
+            if pending_dispatch.execution_target is None and shared_target is None:
+                continue
             outcome = await publish_dispatch(
                 session,
                 pending_dispatch.id,
                 send=_send_job_dispatch_message,
                 allow_republish=pending_dispatch.state == "published",
-                routing=build_execution_routing_dependencies(_redis, settings),
+                routing=routing,
+                execution_target=shared_target,
             )
             if outcome == "published":
                 if pending_dispatch.kind == "generation":
@@ -1418,6 +1637,9 @@ async def _reconcile_undispatched_job_operations_async() -> dict[str, int]:
                 counts["cancel_flags_ttl_applied"] += 1
 
         await session.commit()
+        reconcile_again = (await session.scalar(select(JobDispatch.id).where(*due_predicates).limit(1))) is not None
+    if reconcile_again:
+        reconcile_undispatched_job_operations.apply_async(queue=DISPATCH_QUEUE)
     return counts
 
 
@@ -1763,6 +1985,30 @@ def cleanup_old_jobs() -> dict[str, int]:
     result = asyncio.run(_cleanup_old_jobs_async())
     result["reaped_orphan_jobs"] = reaped
     return result
+
+
+@celery_app.task(name="kick_job_dispatch")
+def kick_job_dispatch(dispatch_id: str, kick_token: str) -> dict[str, str | int | None]:
+    """Publish one outbox row, with a periodic reconciler as durable fallback."""
+    from app.services.dispatch_outbox import release_owned_dispatch_kick
+
+    try:
+        parsed_dispatch_id = uuid.UUID(dispatch_id)
+    except (TypeError, ValueError):
+        release_owned_dispatch_kick(_redis, dispatch_id, kick_token)
+        return {"dispatch_id": str(dispatch_id), "outcome": "invalid"}
+
+    try:
+        result = asyncio.run(_publish_pending_job_dispatches_async(parsed_dispatch_id))
+        next_dispatch_id = result.get("next_dispatch_id")
+        if isinstance(next_dispatch_id, str):
+            kick_job_dispatch.apply_async(
+                args=(next_dispatch_id, str(uuid.uuid4())),
+                queue=DISPATCH_QUEUE,
+            )
+        return result
+    finally:
+        release_owned_dispatch_kick(_redis, parsed_dispatch_id, kick_token)
 
 
 @celery_app.task(name="reconcile_undispatched_job_operations")

@@ -1,8 +1,7 @@
-from unittest.mock import ANY
-
 import pytest
+from sqlalchemy import select
 
-from app.db.models import Job, User
+from app.db.models import Job, JobDispatch, User
 
 
 @pytest.mark.asyncio
@@ -16,9 +15,19 @@ async def test_generate_debits_exactly_one_credit(client, db_session, verified_u
     )
 
     assert response.status_code == 202, "Generate should succeed for verified users with credits."
+    db_session.expire_all()
     after = (await db_session.get(User, verified_user.id)).credits
     assert before - after == 1, "Generate should debit exactly one credit."
-    app.state.dispatch_pipeline.assert_called_once()
+    job = await db_session.get(Job, response.json()["job_id"])
+    dispatch = (
+        await db_session.execute(
+            select(JobDispatch).where(JobDispatch.job_id == job.id, JobDispatch.kind == "generation")
+        )
+    ).scalar_one()
+    assert dispatch.state == "pending"
+    assert dispatch.operation_id == job.id
+    assert dispatch.debited_credits == 1
+    app.state.dispatch_kick.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -39,11 +48,20 @@ async def test_generate_ai_image_template_debits_ai_image_floor(client, db_sessi
 
     assert response.status_code == 202
     assert response.json()["credit_cost"] == 5
+    db_session.expire_all()
     after = (await db_session.get(User, verified_user.id)).credits
     assert before - after == 5
     job = await db_session.get(Job, response.json()["job_id"])
     assert job.credit_cost == 5
-    app.state.dispatch_pipeline.assert_called_once()
+    dispatch = (
+        await db_session.execute(
+            select(JobDispatch).where(JobDispatch.job_id == job.id, JobDispatch.kind == "generation")
+        )
+    ).scalar_one()
+    assert dispatch.state == "pending"
+    assert dispatch.debited_credits == 5
+    assert dispatch.payload["template_id"] == "novelinha_historica"
+    app.state.dispatch_kick.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -121,11 +139,22 @@ async def test_render_debits_pending_credits_once_and_resets_job(
     response = await client.post(f"/api/v1/jobs/{job.id}/render", headers=auth_headers(verified_user))
 
     assert response.status_code == 200, "Render should succeed when the user can pay pending credits."
+    db_session.expire_all()
     refreshed_job = await db_session.get(Job, job.id)
     refreshed_user = await db_session.get(User, verified_user.id)
     assert before - refreshed_user.credits == 2, "Render should debit the full pending-credit amount."
     assert refreshed_job.pending_credits == 0.0, "Render should clear pending credits after charging."
-    app.state.rerender_task.delay.assert_called_once_with(str(job.id), ANY)
+    dispatch = (
+        await db_session.execute(
+            select(JobDispatch).where(JobDispatch.job_id == job.id, JobDispatch.kind == "rerender")
+        )
+    ).scalar_one()
+    assert refreshed_job.rerender_state == "debited"
+    assert dispatch.operation_id == refreshed_job.rerender_operation_id
+    assert dispatch.state == "pending"
+    assert dispatch.debited_credits == 2
+    app.state.rerender_task.apply_async.assert_not_called()
+    app.state.dispatch_kick.assert_called_once()
 
 
 @pytest.mark.asyncio

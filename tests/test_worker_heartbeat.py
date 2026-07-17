@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.worker import worker_heartbeat
-from app.worker.worker_heartbeat import DesktopHeartbeatPublisher
+from app.worker.worker_heartbeat import WorkerHeartbeatPublisher
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = REPO_ROOT / "scripts"
@@ -22,9 +22,9 @@ class RecordingRedis:
         self.calls.append((key, value, ex))
 
 
-def test_desktop_heartbeat_publishes_exact_payload_and_ttl() -> None:
+def test_worker_heartbeat_publishes_validated_identity_and_ttl() -> None:
     redis_client = RecordingRedis()
-    publisher = DesktopHeartbeatPublisher(
+    publisher = WorkerHeartbeatPublisher(
         redis_client=redis_client,
         key="clipia:workers:desktop",
         ttl_seconds=90,
@@ -32,6 +32,7 @@ def test_desktop_heartbeat_publishes_exact_payload_and_ttl() -> None:
         hostname="render-one",
         pid=4242,
         device="cuda",
+        revision="bed9ee8",
         now=lambda: datetime(2026, 7, 16, 12, 30, tzinfo=timezone.utc),
     )
 
@@ -43,9 +44,12 @@ def test_desktop_heartbeat_publishes_exact_payload_and_ttl() -> None:
     assert ttl == 90
     assert json.loads(raw_payload) == {
         "target": "desktop",
+        "role": "render",
+        "queue": "render.desktop",
         "hostname": "render-one",
         "pid": 4242,
         "device": "cuda",
+        "revision": "bed9ee8",
         "updated_at": "2026-07-16T12:30:00+00:00",
     }
 
@@ -62,9 +66,9 @@ class SequencedEvent:
         return len(self.waits) == 2
 
 
-def test_desktop_heartbeat_refreshes_every_thirty_seconds() -> None:
+def test_worker_heartbeat_refreshes_at_configured_interval() -> None:
     redis_client = RecordingRedis()
-    publisher = DesktopHeartbeatPublisher(
+    publisher = WorkerHeartbeatPublisher(
         redis_client=redis_client,
         key="clipia:workers:desktop",
         ttl_seconds=90,
@@ -119,36 +123,64 @@ def _sender_for(*queues: str) -> SimpleNamespace:
     return SimpleNamespace(task_consumer=SimpleNamespace(queues=[SimpleNamespace(name=queue) for queue in queues]))
 
 
-def test_desktop_render_worker_starts_and_stops_heartbeat(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("execution_target", "queue", "expected_target", "expected_role", "expected_key"),
+    [
+        ("notebook", "control", "notebook", "control", "clipia:workers:control"),
+        ("notebook", "dispatch", "notebook", "dispatch", "clipia:workers:dispatch"),
+        ("notebook", "render.notebook", "notebook", "render", "clipia:workers:notebook"),
+        ("desktop", "render.desktop", "desktop", "render", "clipia:workers:desktop"),
+    ],
+)
+def test_dedicated_worker_starts_and_stops_matching_heartbeat(
+    monkeypatch: pytest.MonkeyPatch,
+    execution_target: str,
+    queue: str,
+    expected_target: str,
+    expected_role: str,
+    expected_key: str,
+) -> None:
     publisher = FakePublisher()
-    monkeypatch.setattr(worker_heartbeat.settings, "WORKER_EXECUTION_TARGET", "desktop")
-    monkeypatch.setattr(worker_heartbeat, "_create_publisher", lambda: publisher)
+    captured_specs = []
+    monkeypatch.setattr(worker_heartbeat.settings, "WORKER_EXECUTION_TARGET", execution_target)
+    monkeypatch.setattr(
+        worker_heartbeat,
+        "_create_publisher",
+        lambda spec: captured_specs.append(spec) or publisher,
+    )
     monkeypatch.setattr(worker_heartbeat, "_active_publisher", None)
 
-    worker_heartbeat.on_worker_ready(sender=_sender_for("render.desktop"))
+    worker_heartbeat.on_worker_ready(sender=_sender_for(queue))
     worker_heartbeat.on_worker_shutdown()
 
     assert publisher.starts == 1
     assert publisher.stops == 1
+    assert len(captured_specs) == 1
+    assert captured_specs[0].target == expected_target
+    assert captured_specs[0].role == expected_role
+    assert captured_specs[0].queue == queue
+    assert captured_specs[0].key == expected_key
     assert worker_heartbeat._active_publisher is None
 
 
 @pytest.mark.parametrize(
     ("execution_target", "queues"),
     [
-        ("notebook", ("render.notebook",)),
+        ("desktop", ("render.notebook",)),
+        ("notebook", ("render.desktop",)),
         ("desktop", ("control",)),
         ("desktop", ("control", "render.desktop")),
+        ("notebook", ("unknown",)),
     ],
 )
-def test_notebook_and_control_workers_do_not_publish_desktop_heartbeat(
+def test_mismatched_or_mixed_workers_do_not_publish_heartbeat(
     monkeypatch: pytest.MonkeyPatch,
     execution_target: str,
     queues: tuple[str, ...],
 ) -> None:
     publisher = FakePublisher()
     monkeypatch.setattr(worker_heartbeat.settings, "WORKER_EXECUTION_TARGET", execution_target)
-    monkeypatch.setattr(worker_heartbeat, "_create_publisher", lambda: publisher)
+    monkeypatch.setattr(worker_heartbeat, "_create_publisher", lambda _spec: publisher)
     monkeypatch.setattr(worker_heartbeat, "_active_publisher", None)
 
     worker_heartbeat.on_worker_ready(sender=_sender_for(*queues))
@@ -164,9 +196,20 @@ def _script(name: str) -> str:
 def test_worker_launcher_subscribes_to_one_explicit_named_queue() -> None:
     script = _script("_run-worker.ps1")
 
-    assert "ValidateSet('control', 'render.desktop', 'render.notebook')" in script
+    assert "ValidateSet('control', 'dispatch', 'render.desktop', 'render.notebook')" in script
     assert "--queues=$Queue" in script
     assert "$env:WORKER_EXECUTION_TARGET = $ExecutionTarget" in script
+    assert "celerybeat-schedule" not in script
+
+
+def test_beat_has_a_dedicated_supervised_launcher() -> None:
+    script = _script("_run-beat.ps1")
+    runner = (SCRIPTS / "notebook" / "run-service-task.ps1").read_text(encoding="utf-8")
+
+    assert "while ($true)" in script
+    assert "app.worker.celery_app', 'beat'" in script
+    assert "Beat encerrou; reiniciando" in script
+    assert "'Clipia-Beat'" in runner
 
 
 def test_worker_launcher_redirects_attempts_then_appends_to_durable_logs() -> None:

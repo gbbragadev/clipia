@@ -45,6 +45,9 @@ class Settings(BaseSettings):
 
     # Database
     DATABASE_URL: str = "postgresql+asyncpg://clipia:clipia_dev@localhost:5435/clipia"
+    DB_POOL_SIZE: int = 12
+    DB_MAX_OVERFLOW: int = 8
+    DB_POOL_TIMEOUT_SECONDS: int = 5
 
     # Auth
     JWT_SECRET: str = "dev-secret-change-in-production"
@@ -55,12 +58,25 @@ class Settings(BaseSettings):
 
     # Redis
     REDIS_URL: str = "redis://localhost:6382/0"
+    REDIS_MAX_CONNECTIONS: int = 64
+    REDIS_POOL_WAIT_SECONDS: int = 1
+    REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS: int = 2
+    REDIS_SOCKET_TIMEOUT_SECONDS: int = 2
+    REDIS_HEALTH_CHECK_INTERVAL_SECONDS: int = 30
 
     # Celery routing: control-plane work stays on the notebook while render
     # jobs use one immutable execution target selected before broker publish.
     CONTROL_QUEUE: Literal["control"] = "control"
+    DISPATCH_QUEUE: Literal["dispatch"] = "dispatch"
     RENDER_DESKTOP_QUEUE: Literal["render.desktop"] = "render.desktop"
     RENDER_NOTEBOOK_QUEUE: Literal["render.notebook"] = "render.notebook"
+    CONTROL_HEARTBEAT_KEY: str = "clipia:workers:control"
+    DISPATCH_HEARTBEAT_KEY: str = "clipia:workers:dispatch"
+    NOTEBOOK_HEARTBEAT_KEY: str = "clipia:workers:notebook"
+    BEAT_HEARTBEAT_KEY: str = "clipia:scheduler:beat"
+    BEAT_HEARTBEAT_TTL_SECONDS: int = 60
+    LOCAL_WORKER_HEARTBEAT_TTL_SECONDS: int = 30
+    LOCAL_WORKER_HEARTBEAT_POLL_SECONDS: int = 10
     DESKTOP_HEARTBEAT_KEY: str = "clipia:workers:desktop"
     DESKTOP_HEARTBEAT_TTL_SECONDS: int = 90
     DESKTOP_HEARTBEAT_POLL_SECONDS: int = 30
@@ -71,6 +87,8 @@ class Settings(BaseSettings):
 
     # Paths
     STORAGE_DIR: Path = BASE_DIR / "storage"
+    DISK_RESERVE_BYTES: int = 150 * 1024**3
+    JOB_DISK_HEADROOM_BYTES: int = 2 * 1024**3
     REFERENCE_VOICE: Path = BASE_DIR / "reference_voices" / "narrator_ptbr.wav"
     FONT_PATH: Path = BASE_DIR / "fonts" / "Montserrat-Bold.ttf"
 

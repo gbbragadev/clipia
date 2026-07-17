@@ -28,6 +28,20 @@ foreach ($path in @($projectRoot, $pythonPath)) {
 }
 New-Item -ItemType Directory -Path $runtimePath -Force | Out-Null
 
+$revision = ''
+$revisionPath = Join-Path $projectRoot 'DEPLOY_REVISION'
+if (Test-Path -LiteralPath $revisionPath -PathType Leaf) {
+    $revision = (Get-Content -LiteralPath $revisionPath -Raw).Trim()
+}
+elseif (Get-Command git.exe -ErrorAction SilentlyContinue) {
+    $revision = [string](& git.exe -C $projectRoot rev-parse HEAD 2>$null)
+    $revision = $revision.Trim()
+}
+if ($revision -notmatch '^[0-9a-f]{7,40}$') {
+    throw 'Nao foi possivel provar a revisao do worker desktop.'
+}
+$env:GIT_SHA = $revision
+
 function Test-TcpPort {
     param([int]$Port)
     $client = [Net.Sockets.TcpClient]::new()

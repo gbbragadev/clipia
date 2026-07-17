@@ -4,8 +4,10 @@ import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+from sqlalchemy import select
+
 from app.api import routes as api_routes
-from app.db.models import User
+from app.db.models import JobDispatch, User
 from app.models import GenerateRequest, RegenerateTTSRequest
 from app.services.tts import synthesize_narration
 from tests.voice_test_support import DummyRequest, create_job, create_test_env, run
@@ -13,11 +15,14 @@ from tests.voice_test_support import DummyRequest, create_job, create_test_env, 
 
 def test_generate_endpoint_still_works(tmp_path, monkeypatch):
     env = create_test_env(tmp_path, monkeypatch)
-    monkeypatch.setattr(api_routes, "dispatch_pipeline", Mock())
+    monkeypatch.setattr(api_routes.settings, "DISK_RESERVE_BYTES", 0)
+    monkeypatch.setattr(api_routes.settings, "JOB_DISK_HEADROOM_BYTES", 0)
+    kick = Mock()
+    monkeypatch.setattr(api_routes.kick_job_dispatch, "apply_async", kick)
 
     async def _case():
         async with env.session_factory() as db:
-            return await api_routes.generate.__wrapped__(
+            response = await api_routes.generate.__wrapped__(
                 request=DummyRequest(),
                 req=GenerateRequest(
                     topic="Tema valido para verificar o fluxo legado", style="educational", duration_target=45
@@ -25,10 +30,17 @@ def test_generate_endpoint_still_works(tmp_path, monkeypatch):
                 user=env.verified_user,
                 db=db,
             )
+            dispatch = (
+                await db.execute(select(JobDispatch).where(JobDispatch.job_id == response["job_id"]))
+            ).scalar_one()
+            return response, dispatch
 
-    response = run(_case())
+    response, dispatch = run(_case())
     assert response["status"] == "queued"
     assert "job_id" in response
+    assert dispatch.state == "pending"
+    assert dispatch.published_at is None
+    kick.assert_called_once()
 
 
 def test_edge_tts_still_works(tmp_path):
@@ -181,7 +193,10 @@ def test_regenerate_tts_edge_default(tmp_path, monkeypatch):
 
 def test_credits_debit_1_for_edge(tmp_path, monkeypatch):
     env = create_test_env(tmp_path, monkeypatch)
-    monkeypatch.setattr(api_routes, "dispatch_pipeline", Mock())
+    monkeypatch.setattr(api_routes.settings, "DISK_RESERVE_BYTES", 0)
+    monkeypatch.setattr(api_routes.settings, "JOB_DISK_HEADROOM_BYTES", 0)
+    kick = Mock()
+    monkeypatch.setattr(api_routes.kick_job_dispatch, "apply_async", kick)
 
     async def _case():
         async with env.session_factory() as db:
@@ -195,31 +210,44 @@ def test_credits_debit_1_for_edge(tmp_path, monkeypatch):
                 db=db,
             )
             after = (await db.get(User, env.verified_user.id)).credits
-            return before, after, response
+            dispatch = (
+                await db.execute(select(JobDispatch).where(JobDispatch.job_id == response["job_id"]))
+            ).scalar_one()
+            return before, after, response, dispatch
 
-    before, after, response = run(_case())
+    before, after, response, dispatch = run(_case())
     assert response["credit_cost"] == 1
     assert before - after == 1
+    assert dispatch.debited_credits == 1
+    assert dispatch.state == "pending"
+    kick.assert_called_once()
 
 
 def test_render_endpoint_unchanged(tmp_path, monkeypatch):
     env = create_test_env(tmp_path, monkeypatch)
     job = create_job(env, status="completed")
     (env.storage_dir / "jobs" / str(job.id)).mkdir(parents=True)
-    apply_async_mock = Mock()
-    monkeypatch.setattr("app.worker.tasks.task_rerender_video.apply_async", apply_async_mock)
+    rerender_publish = Mock()
+    kick = Mock()
+    monkeypatch.setattr("app.worker.tasks.task_rerender_video.apply_async", rerender_publish)
+    monkeypatch.setattr(api_routes.kick_job_dispatch, "apply_async", kick)
 
     async def _case():
         async with env.session_factory() as db:
-            return await api_routes.render_video(job_id=str(job.id), user=env.verified_user, db=db)
+            response = await api_routes.render_video(job_id=str(job.id), user=env.verified_user, db=db)
+            dispatch = (
+                await db.execute(
+                    select(JobDispatch).where(JobDispatch.job_id == job.id, JobDispatch.kind == "rerender")
+                )
+            ).scalar_one()
+            return response, dispatch
 
-    response = run(_case())
+    response, dispatch = run(_case())
     assert response["status"] == "rendering"
-    apply_async_mock.assert_called_once()
-    call = apply_async_mock.call_args
-    assert call.kwargs["args"][0] == str(job.id)
-    assert len(call.kwargs["args"]) == 4
-    assert call.kwargs["args"][3] == call.kwargs["task_id"]
+    assert dispatch.kind == "rerender"
+    assert dispatch.state == "pending"
+    rerender_publish.assert_not_called()
+    kick.assert_called_once()
 
 
 def test_job_list_format_unchanged(tmp_path, monkeypatch):

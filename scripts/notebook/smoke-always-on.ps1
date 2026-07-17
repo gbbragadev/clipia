@@ -59,7 +59,7 @@ function Test-Http {
     Add-Result $Name $false $detail
 }
 
-$requiredTasks = @('Data', 'Clipia-API', 'Clipia-Control', 'Clipia-RenderNotebook', 'Clipia-Frontend', 'Traco-Stack', 'StatusPage', 'Ops-Companion', 'Cloudflared')
+$requiredTasks = @('Data', 'Clipia-API', 'Clipia-Control', 'Clipia-Dispatch', 'Clipia-RenderNotebook', 'Clipia-Frontend', 'Traco-Stack', 'StatusPage', 'Ops-Companion', 'Cloudflared')
 foreach ($name in $requiredTasks) {
     $task = Get-ScheduledTask -TaskName "$taskPrefix-$name" -ErrorAction SilentlyContinue
     $info = if ($task) { Get-ScheduledTaskInfo -TaskName "$taskPrefix-$name" -ErrorAction SilentlyContinue } else { $null }

@@ -6,10 +6,11 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from fastapi import HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials
+from sqlalchemy import select
 
 from app.api import routes as api_routes
 from app.auth.dependencies import get_current_user
-from app.db.models import Job, User
+from app.db.models import Job, JobDispatch, User
 from app.models import GenerateRequest, RegenerateTTSRequest, VoiceDesignRequest
 from tests.voice_test_support import (
     VALID_WAV,
@@ -324,7 +325,10 @@ def test_upload_audio_unauthenticated(tmp_path, monkeypatch):
 
 def test_generate_with_edge_costs_1_credit(tmp_path, monkeypatch):
     env = create_test_env(tmp_path, monkeypatch)
-    monkeypatch.setattr(api_routes, "dispatch_pipeline", Mock())
+    monkeypatch.setattr(api_routes.settings, "DISK_RESERVE_BYTES", 0)
+    monkeypatch.setattr(api_routes.settings, "JOB_DISK_HEADROOM_BYTES", 0)
+    kick = Mock()
+    monkeypatch.setattr(api_routes.kick_job_dispatch, "apply_async", kick)
 
     async def _case():
         async with env.session_factory() as db:
@@ -341,16 +345,26 @@ def test_generate_with_edge_costs_1_credit(tmp_path, monkeypatch):
                 db=db,
             )
             after = (await db.get(User, env.verified_user.id)).credits
-            return before, after, response
+            dispatch = (
+                await db.execute(select(JobDispatch).where(JobDispatch.job_id == response["job_id"]))
+            ).scalar_one()
+            return before, after, response, dispatch
 
-    before, after, response = run(_case())
+    before, after, response, dispatch = run(_case())
     assert response["credit_cost"] == 1
     assert before - after == 1
+    assert dispatch.debited_credits == 1
+    assert dispatch.payload["voice_provider"] == "edge"
+    assert dispatch.state == "pending"
+    kick.assert_called_once()
 
 
 def test_generate_with_elevenlabs_costs_2_credits(tmp_path, monkeypatch):
     env = create_test_env(tmp_path, monkeypatch)
-    monkeypatch.setattr(api_routes, "dispatch_pipeline", Mock())
+    monkeypatch.setattr(api_routes.settings, "DISK_RESERVE_BYTES", 0)
+    monkeypatch.setattr(api_routes.settings, "JOB_DISK_HEADROOM_BYTES", 0)
+    kick = Mock()
+    monkeypatch.setattr(api_routes.kick_job_dispatch, "apply_async", kick)
 
     async def _case():
         async with env.session_factory() as db:
@@ -368,16 +382,24 @@ def test_generate_with_elevenlabs_costs_2_credits(tmp_path, monkeypatch):
                 db=db,
             )
             after = (await db.get(User, env.verified_user.id)).credits
-            return before, after, response
+            dispatch = (
+                await db.execute(select(JobDispatch).where(JobDispatch.job_id == response["job_id"]))
+            ).scalar_one()
+            return before, after, response, dispatch
 
-    before, after, response = run(_case())
+    before, after, response, dispatch = run(_case())
     assert response["credit_cost"] == 2
     assert before - after == 2
+    assert dispatch.debited_credits == 2
+    assert dispatch.payload["voice_provider"] == "elevenlabs"
+    assert dispatch.state == "pending"
+    kick.assert_called_once()
 
 
 def test_generate_with_elevenlabs_insufficient_credits(tmp_path, monkeypatch):
     env = create_test_env(tmp_path, monkeypatch)
-    monkeypatch.setattr(api_routes, "dispatch_pipeline", Mock())
+    monkeypatch.setattr(api_routes.settings, "DISK_RESERVE_BYTES", 0)
+    monkeypatch.setattr(api_routes.settings, "JOB_DISK_HEADROOM_BYTES", 0)
 
     async def _case():
         async with env.session_factory() as db:
@@ -402,29 +424,16 @@ def test_generate_with_elevenlabs_insufficient_credits(tmp_path, monkeypatch):
     assert exc.value.status_code == 402
 
 
-def test_generate_passes_voice_config_to_redis(tmp_path, monkeypatch):
+def test_generate_persists_voice_config_in_dispatch_outbox(tmp_path, monkeypatch):
     env = create_test_env(tmp_path, monkeypatch)
-    redis_calls = []
-
-    def fake_dispatch(
-        job_id,
-        _topic,
-        _style,
-        _duration_target,
-        template_id="stock_narration",
-        voice_provider="edge",
-        voice_config=None,
-        trend_context=None,
-        narration_mode="single",
-        **_dispatch_metadata,
-    ):
-        redis_calls.append((job_id, template_id, voice_provider, voice_config))
-
-    monkeypatch.setattr(api_routes, "dispatch_pipeline", fake_dispatch)
+    monkeypatch.setattr(api_routes.settings, "DISK_RESERVE_BYTES", 0)
+    monkeypatch.setattr(api_routes.settings, "JOB_DISK_HEADROOM_BYTES", 0)
+    kick = Mock()
+    monkeypatch.setattr(api_routes.kick_job_dispatch, "apply_async", kick)
 
     async def _case():
         async with env.session_factory() as db:
-            return await api_routes.generate.__wrapped__(
+            response = await api_routes.generate.__wrapped__(
                 request=DummyRequest(),
                 req=GenerateRequest(
                     topic="Tema valido para video premium elevenlabs",
@@ -436,16 +445,25 @@ def test_generate_passes_voice_config_to_redis(tmp_path, monkeypatch):
                 user=env.verified_user,
                 db=db,
             )
+            dispatch = (
+                await db.execute(select(JobDispatch).where(JobDispatch.job_id == response["job_id"]))
+            ).scalar_one()
+            return response, dispatch
 
-    response = run(_case())
-    assert redis_calls[0][2] == "elevenlabs"
-    assert redis_calls[0][3] == {"voice_id": "el_abc123"}
+    response, dispatch = run(_case())
+    assert dispatch.payload["voice_provider"] == "elevenlabs"
+    assert dispatch.payload["voice_config"] == {"voice_id": "el_abc123"}
+    assert dispatch.state == "pending"
     assert response["status"] == "queued"
+    kick.assert_called_once()
 
 
 def test_generate_backwards_compatible(tmp_path, monkeypatch):
     env = create_test_env(tmp_path, monkeypatch)
-    monkeypatch.setattr(api_routes, "dispatch_pipeline", Mock())
+    monkeypatch.setattr(api_routes.settings, "DISK_RESERVE_BYTES", 0)
+    monkeypatch.setattr(api_routes.settings, "JOB_DISK_HEADROOM_BYTES", 0)
+    kick = Mock()
+    monkeypatch.setattr(api_routes.kick_job_dispatch, "apply_async", kick)
 
     async def _case():
         async with env.session_factory() as db:
@@ -460,12 +478,16 @@ def test_generate_backwards_compatible(tmp_path, monkeypatch):
             )
             after = (await db.get(User, env.verified_user.id)).credits
             job = await db.get(Job, response["job_id"])
-            return before, after, response, job
+            dispatch = (await db.execute(select(JobDispatch).where(JobDispatch.job_id == job.id))).scalar_one()
+            return before, after, response, job, dispatch
 
-    before, after, response, job = run(_case())
+    before, after, response, job, dispatch = run(_case())
     assert response["credit_cost"] == 1
     assert job.voice_provider == "edge"
     assert before - after == 1
+    assert dispatch.payload["voice_provider"] == "edge"
+    assert dispatch.state == "pending"
+    kick.assert_called_once()
 
 
 def test_regenerate_tts_with_edge(tmp_path, monkeypatch):

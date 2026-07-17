@@ -22,7 +22,6 @@ from app.db.engine import build_engine
 from app.db.models import CreditPurchase, Job, JobDispatch
 from app.payments.states import canonical_payment_state_expression
 from app.redis_pool import get_redis
-from app.worker.celery_app import celery_app
 
 logger = logging.getLogger("clipia.access")
 
@@ -31,7 +30,7 @@ _REQUEST_COUNTS: Counter[tuple[str, str, str]] = Counter()
 _CREDIT_TOTALS: Counter[str] = Counter()
 _AUTH_TRANSPORT_COUNTS: Counter[str] = Counter()
 _METRIC_LOCK = Lock()
-_HEALTH_CACHE: dict[str, Any] = {"expires_at": 0.0, "payload": None}
+_HEALTH_CACHE: dict[str, Any] = {"expires_at": 0.0, "payload": None, "in_flight": None}
 _PUBLIC_SHARE_LOG_PATH = re.compile(r"^/api/v1/public-shares/[^/]+(?P<suffix>/.*)?$")
 
 
@@ -115,10 +114,26 @@ async def get_deep_health(version: str) -> dict[str, Any]:
     if cached is not None and now < _HEALTH_CACHE["expires_at"]:
         return cached
 
-    payload = await _compute_deep_health(version)
-    _HEALTH_CACHE["payload"] = payload
-    _HEALTH_CACHE["expires_at"] = now + 10
-    return payload
+    in_flight = _HEALTH_CACHE.get("in_flight")
+    current_loop = asyncio.get_running_loop()
+    if isinstance(in_flight, asyncio.Task) and not in_flight.done() and in_flight.get_loop() is current_loop:
+        return await asyncio.shield(in_flight)
+
+    task = current_loop.create_task(_compute_and_cache_deep_health(version))
+    _HEALTH_CACHE["in_flight"] = task
+    return await asyncio.shield(task)
+
+
+async def _compute_and_cache_deep_health(version: str) -> dict[str, Any]:
+    task = asyncio.current_task()
+    try:
+        payload = await _compute_deep_health(version)
+        _HEALTH_CACHE["payload"] = payload
+        _HEALTH_CACHE["expires_at"] = time.monotonic() + 10
+        return payload
+    finally:
+        if _HEALTH_CACHE.get("in_flight") is task:
+            _HEALTH_CACHE["in_flight"] = None
 
 
 async def _compute_deep_health(version: str) -> dict[str, Any]:
@@ -133,9 +148,9 @@ async def _compute_deep_health(version: str) -> dict[str, Any]:
         "storage": storage["status"],
         "celery": celery["status"],
     }
-    if statuses["database"] == "down" or statuses["redis"] == "down":
+    if statuses["database"] == "down" or statuses["redis"] == "down" or statuses["storage"] == "down":
         overall = "unhealthy"
-    elif statuses["celery"] == "down":
+    elif statuses["celery"] != "up":
         overall = "degraded"
     else:
         overall = "healthy"
@@ -159,10 +174,12 @@ async def _compute_deep_health(version: str) -> dict[str, Any]:
 @asynccontextmanager
 async def _runtime_session() -> AsyncSession:
     engine = build_engine(settings.DATABASE_URL)
-    session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    async with session_factory() as session:
-        yield session
-    await engine.dispose()
+    try:
+        session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        async with session_factory() as session:
+            yield session
+    finally:
+        await engine.dispose()
 
 
 async def _check_database() -> dict[str, Any]:
@@ -195,31 +212,157 @@ def _storage_check() -> dict[str, Any]:
     settings.STORAGE_DIR.mkdir(parents=True, exist_ok=True)
     writable = os.access(settings.STORAGE_DIR, os.W_OK)
     usage = shutil.disk_usage(settings.STORAGE_DIR)
-    status = "up" if writable else "down"
+    required_free = settings.DISK_RESERVE_BYTES + settings.JOB_DISK_HEADROOM_BYTES
+    status = "up" if writable and usage.free >= required_free else "down"
     return {
         "status": status,
         "writable": writable,
         "free_gb": round(usage.free / (1024**3), 2),
+        "required_free_gb": round(required_free / (1024**3), 2),
     }
 
 
 async def _check_storage() -> dict[str, Any]:
-    return await asyncio.to_thread(_storage_check)
+    try:
+        return await asyncio.to_thread(_storage_check)
+    except Exception:
+        return {
+            "status": "down",
+            "writable": False,
+            "free_gb": 0.0,
+            "required_free_gb": round(
+                (settings.DISK_RESERVE_BYTES + settings.JOB_DISK_HEADROOM_BYTES) / (1024**3),
+                2,
+            ),
+        }
 
 
-def _celery_ping() -> list[dict[str, str]] | None:
-    return celery_app.control.ping(timeout=2)
+def _valid_worker_heartbeat(
+    raw_payload: str | bytes | None,
+    ttl: int,
+    *,
+    max_ttl: int,
+    target: str,
+    role: str,
+    queue: str,
+    expected_revision: str,
+) -> bool:
+    if not (0 < ttl <= max_ttl) or raw_payload is None:
+        return False
+    try:
+        payload = json.loads(raw_payload)
+        updated_at = datetime.fromisoformat(str(payload.get("updated_at", "")))
+    except (AttributeError, TypeError, ValueError, json.JSONDecodeError):
+        return False
+    return (
+        isinstance(payload, dict)
+        and payload.get("target") == target
+        and payload.get("role") == role
+        and payload.get("queue") == queue
+        and payload.get("revision") == expected_revision
+        and updated_at.tzinfo is not None
+    )
+
+
+def _worker_heartbeat_snapshot() -> dict[str, Any]:
+    client = get_redis()
+    heartbeat_specs = (
+        (
+            "control",
+            settings.CONTROL_HEARTBEAT_KEY,
+            settings.LOCAL_WORKER_HEARTBEAT_TTL_SECONDS,
+            "notebook",
+            "control",
+            settings.CONTROL_QUEUE,
+            True,
+        ),
+        (
+            "dispatch",
+            settings.DISPATCH_HEARTBEAT_KEY,
+            settings.LOCAL_WORKER_HEARTBEAT_TTL_SECONDS,
+            "notebook",
+            "dispatch",
+            settings.DISPATCH_QUEUE,
+            True,
+        ),
+        (
+            "render.notebook",
+            settings.NOTEBOOK_HEARTBEAT_KEY,
+            settings.LOCAL_WORKER_HEARTBEAT_TTL_SECONDS,
+            "notebook",
+            "render",
+            settings.RENDER_NOTEBOOK_QUEUE,
+            True,
+        ),
+        (
+            "beat",
+            settings.BEAT_HEARTBEAT_KEY,
+            settings.BEAT_HEARTBEAT_TTL_SECONDS,
+            "notebook",
+            "scheduler",
+            settings.CONTROL_QUEUE,
+            True,
+        ),
+        (
+            "render.desktop",
+            settings.DESKTOP_HEARTBEAT_KEY,
+            settings.DESKTOP_HEARTBEAT_TTL_SECONDS,
+            "desktop",
+            "render",
+            settings.RENDER_DESKTOP_QUEUE,
+            False,
+        ),
+    )
+
+    required: dict[str, str] = {}
+    optional: dict[str, str] = {}
+    workers = 0
+    for name, key, max_ttl, target, role, queue, is_required in heartbeat_specs:
+        raw_payload = client.get(key)
+        ttl = int(client.ttl(key))
+        worker_status = (
+            "up"
+            if _valid_worker_heartbeat(
+                raw_payload,
+                ttl,
+                max_ttl=max_ttl,
+                target=target,
+                role=role,
+                queue=queue,
+                expected_revision=settings.GIT_SHA,
+            )
+            else "down"
+        )
+        if worker_status == "up" and role != "scheduler":
+            workers += 1
+        (required if is_required else optional)[name] = worker_status
+
+    return {
+        "status": "up" if all(value == "up" for value in required.values()) else "down",
+        "workers": workers,
+        "required": required,
+        "optional": optional,
+    }
 
 
 async def _check_celery() -> dict[str, Any]:
     try:
-        async with asyncio.timeout(3):
-            replies = await asyncio.to_thread(_celery_ping)
-        workers = len(replies or [])
-        status = "up" if workers > 0 else "down"
-        return {"status": status, "workers": workers}
+        async with asyncio.timeout(2):
+            return await asyncio.to_thread(_worker_heartbeat_snapshot)
     except Exception:
-        return {"status": "down", "workers": 0}
+        # Broker availability is already reported by checks.redis. Worker state
+        # is unknowable when the shared TTL store cannot be read.
+        return {
+            "status": "unknown",
+            "workers": 0,
+            "required": {
+                "control": "unknown",
+                "dispatch": "unknown",
+                "render.notebook": "unknown",
+                "beat": "unknown",
+            },
+            "optional": {"render.desktop": "unknown"},
+        }
 
 
 async def render_metrics() -> str:

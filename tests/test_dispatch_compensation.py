@@ -11,11 +11,13 @@ import pytest
 from sqlalchemy import select, update
 
 from app.api import routes as api_routes
+from app.config import settings
 from app.db.models import Job, JobDispatch, User
-from app.services import job_operations
+from app.services import dispatch_outbox, job_operations
 from app.services.dispatch_outbox import claim_generation_dispatch, claim_rerender_dispatch
 from app.worker import tasks as worker_tasks
 from app.worker.celery_app import celery_app
+from app.worker.execution_routing import notebook_fallback_routing_dependencies
 from tests.voice_test_support import create_job, create_test_env, run
 
 
@@ -29,6 +31,15 @@ def _generate_payload() -> dict:
             "scenes": [{"text": "Cena inicial", "duration_hint": 5}],
         },
     }
+
+
+async def _run_background_dispatch(test_db, dispatch_id: uuid.UUID, monkeypatch) -> dict[str, str]:
+    db_engine_module = importlib.import_module("app.db.engine")
+    monkeypatch.setattr(db_engine_module, "worker_session", test_db["session_factory"])
+    return await worker_tasks._publish_job_dispatch_async(
+        dispatch_id,
+        routing=notebook_fallback_routing_dependencies(settings),
+    )
 
 
 @pytest.mark.asyncio
@@ -107,7 +118,7 @@ async def test_generate_compensation_preserves_claimed_work_without_manual_refun
         )
         return "send_failed"
 
-    monkeypatch.setattr(api_routes, "publish_dispatch", accepted_before_send_error)
+    monkeypatch.setattr(dispatch_outbox, "publish_dispatch", accepted_before_send_error)
 
     response = await client.post(
         "/api/v1/generate",
@@ -116,6 +127,13 @@ async def test_generate_compensation_preserves_claimed_work_without_manual_refun
     )
 
     assert response.status_code == 202
+    async with test_db["session_factory"]() as session:
+        dispatch_id = (
+            await session.execute(
+                select(JobDispatch.id).where(JobDispatch.job_id == uuid.UUID(response.json()["job_id"]))
+            )
+        ).scalar_one()
+    await _run_background_dispatch(test_db, dispatch_id, monkeypatch)
     job_id = uuid.UUID(response.json()["job_id"])
     async with test_db["session_factory"]() as session:
         persisted_job = await session.get(Job, job_id)
@@ -168,7 +186,7 @@ async def test_generate_compensation_detects_worker_refund_before_ambiguous_send
         await session.commit()
         return "send_failed"
 
-    monkeypatch.setattr(api_routes, "publish_dispatch", refunded_before_send_error)
+    monkeypatch.setattr(dispatch_outbox, "publish_dispatch", refunded_before_send_error)
 
     response = await client.post(
         "/api/v1/generate",
@@ -176,7 +194,10 @@ async def test_generate_compensation_detects_worker_refund_before_ambiguous_send
         json=_generate_payload(),
     )
 
-    assert response.status_code == 503
+    assert response.status_code == 202
+    async with test_db["session_factory"]() as session:
+        dispatch_id = (await session.execute(select(JobDispatch.id))).scalar_one()
+    await _run_background_dispatch(test_db, dispatch_id, monkeypatch)
     async with test_db["session_factory"]() as session:
         job = (await session.execute(select(Job).where(Job.user_id == verified_user.id))).scalar_one()
         persisted_user = await session.get(User, verified_user.id)
@@ -184,7 +205,7 @@ async def test_generate_compensation_detects_worker_refund_before_ambiguous_send
     assert persisted_user is not None and persisted_user.credits == 5
     assert job.generation_refunded_at is not None
     assert dispatch.state == "cancelled" and dispatch.claimed_at is not None
-    cleanup.assert_called_once_with(str(job.id))
+    cleanup.assert_not_called()
     release_quota.assert_not_called()
     alert.assert_not_called()
 
@@ -193,6 +214,7 @@ async def test_generate_compensation_detects_worker_refund_before_ambiguous_send
 async def test_rerender_compensation_preserves_claimed_work_without_terminal_overwrite(
     client,
     db_session,
+    test_db,
     verified_user,
     auth_headers,
     job_factory,
@@ -228,11 +250,18 @@ async def test_rerender_compensation_preserves_claimed_work_without_terminal_ove
         )
         return "send_failed"
 
-    monkeypatch.setattr(api_routes, "publish_dispatch", accepted_before_send_error)
+    monkeypatch.setattr(dispatch_outbox, "publish_dispatch", accepted_before_send_error)
 
     response = await client.post(f"/api/v1/jobs/{job.id}/render", headers=auth_headers(verified_user))
 
     assert response.status_code == 200
+    db_session.expire_all()
+    dispatch_id = (
+        await db_session.execute(
+            select(JobDispatch.id).where(JobDispatch.job_id == job.id, JobDispatch.kind == "rerender")
+        )
+    ).scalar_one()
+    await _run_background_dispatch(test_db, dispatch_id, monkeypatch)
     db_session.expire_all()
     persisted_job = await db_session.get(Job, job.id)
     persisted_user = await db_session.get(User, verified_user.id)
@@ -252,6 +281,7 @@ async def test_rerender_compensation_preserves_claimed_work_without_terminal_ove
 async def test_rerender_compensation_detects_worker_refund_before_ambiguous_send_result(
     client,
     db_session,
+    test_db,
     verified_user,
     auth_headers,
     job_factory,
@@ -282,11 +312,18 @@ async def test_rerender_compensation_detects_worker_refund_before_ambiguous_send
         await session.commit()
         return "send_failed"
 
-    monkeypatch.setattr(api_routes, "publish_dispatch", refunded_before_send_error)
+    monkeypatch.setattr(dispatch_outbox, "publish_dispatch", refunded_before_send_error)
 
     response = await client.post(f"/api/v1/jobs/{job.id}/render", headers=auth_headers(verified_user))
 
-    assert response.status_code == 503
+    assert response.status_code == 200
+    db_session.expire_all()
+    dispatch_id = (
+        await db_session.execute(
+            select(JobDispatch.id).where(JobDispatch.job_id == job.id, JobDispatch.kind == "rerender")
+        )
+    ).scalar_one()
+    await _run_background_dispatch(test_db, dispatch_id, monkeypatch)
     db_session.expire_all()
     persisted_job = await db_session.get(Job, job.id)
     persisted_user = await db_session.get(User, verified_user.id)
@@ -298,8 +335,7 @@ async def test_rerender_compensation_detects_worker_refund_before_ambiguous_send
     assert persisted_job is not None and persisted_job.rerender_state == "refunded"
     assert persisted_user is not None and persisted_user.credits == 5
     assert dispatch.state == "cancelled" and dispatch.claimed_at is not None
-    terminal.assert_called_once()
-    assert terminal.call_args.kwargs["status"] == "completed"
+    terminal.assert_not_called()
     alert.assert_not_called()
 
 
@@ -311,6 +347,7 @@ async def test_generate_dispatch_failure_refunds_and_cleans_custom_script(
     app,
     test_db,
     storage_dir: Path,
+    monkeypatch,
 ):
     app.state.dispatch_pipeline.side_effect = RuntimeError("broker unavailable")
 
@@ -320,13 +357,22 @@ async def test_generate_dispatch_failure_refunds_and_cleans_custom_script(
         json=_generate_payload(),
     )
 
-    assert response.status_code == 503
+    assert response.status_code == 202
+    async with test_db["session_factory"]() as session:
+        job = (await session.execute(select(Job).where(Job.user_id == verified_user.id))).scalar_one()
+        dispatch = (await session.execute(select(JobDispatch).where(JobDispatch.job_id == job.id))).scalar_one()
+    publish_result = await _run_background_dispatch(test_db, dispatch.id, monkeypatch)
+    assert publish_result["outcome"] == "send_failed"
+    reconcile_result = await worker_tasks._reconcile_undispatched_job_operations_async()
     async with test_db["session_factory"]() as session:
         user = await session.get(User, verified_user.id)
         job = (await session.execute(select(Job).where(Job.user_id == verified_user.id))).scalar_one()
+        dispatch = (await session.execute(select(JobDispatch).where(JobDispatch.job_id == job.id))).scalar_one()
+    assert reconcile_result["dispatch_generation_refunded"] == 1
     assert user.credits == 5
     assert job.status == "failed"
     assert job.generation_refunded_at is not None
+    assert dispatch.state == "cancelled"
     assert not (storage_dir / "jobs" / str(job.id)).exists()
 
 
@@ -339,12 +385,12 @@ async def test_generate_marker_failure_after_broker_acceptance_reconciles_withou
     test_db,
     monkeypatch,
 ):
-    original_marker = api_routes.mark_generation_dispatched
+    original_marker = job_operations.mark_generation_dispatched
 
     async def fail_marker(*_args, **_kwargs):
         raise RuntimeError("database unavailable after dispatch")
 
-    monkeypatch.setattr(api_routes, "mark_generation_dispatched", fail_marker)
+    monkeypatch.setattr(job_operations, "mark_generation_dispatched", fail_marker)
 
     response = await client.post(
         "/api/v1/generate",
@@ -353,6 +399,10 @@ async def test_generate_marker_failure_after_broker_acceptance_reconciles_withou
     )
 
     assert response.status_code == 202
+    async with test_db["session_factory"]() as session:
+        dispatch_id = (await session.execute(select(JobDispatch.id))).scalar_one()
+    with pytest.raises(RuntimeError, match="database unavailable after dispatch"):
+        await _run_background_dispatch(test_db, dispatch_id, monkeypatch)
     async with test_db["session_factory"]() as session:
         user = await session.get(User, verified_user.id)
         job = (await session.execute(select(Job).where(Job.user_id == verified_user.id))).scalar_one()
@@ -368,7 +418,7 @@ async def test_generate_marker_failure_after_broker_acceptance_reconciles_withou
         persisted = await session.get(Job, job.id)
         persisted.created_at = datetime.now(timezone.utc) - timedelta(hours=7)
         await session.commit()
-    monkeypatch.setattr(api_routes, "mark_generation_dispatched", original_marker)
+    monkeypatch.setattr(job_operations, "mark_generation_dispatched", original_marker)
     db_engine_module = importlib.import_module("app.db.engine")
     monkeypatch.setattr(db_engine_module, "worker_session", test_db["session_factory"])
 
@@ -403,7 +453,8 @@ async def test_generate_double_marker_failure_replays_from_sql_outbox_without_re
             raise RuntimeError("redis acceptance marker unavailable")
         return original_hset(key, mapping)
 
-    monkeypatch.setattr(api_routes, "mark_generation_dispatched", fail_db_marker)
+    original_marker = job_operations.mark_generation_dispatched
+    monkeypatch.setattr(job_operations, "mark_generation_dispatched", fail_db_marker)
     monkeypatch.setattr(app.state.fake_redis, "hset", fail_accepted_hset)
 
     response = await client.post(
@@ -413,6 +464,10 @@ async def test_generate_double_marker_failure_replays_from_sql_outbox_without_re
     )
 
     assert response.status_code == 202
+    async with test_db["session_factory"]() as session:
+        initial_dispatch_id = (await session.execute(select(JobDispatch.id))).scalar_one()
+    with pytest.raises(RuntimeError, match="database marker unavailable"):
+        await _run_background_dispatch(test_db, initial_dispatch_id, monkeypatch)
     async with test_db["session_factory"]() as session:
         job = (await session.execute(select(Job).where(Job.user_id == verified_user.id))).scalar_one()
         dispatch = (await session.execute(select(JobDispatch).where(JobDispatch.job_id == job.id))).scalar_one()
@@ -426,6 +481,7 @@ async def test_generate_double_marker_failure_replays_from_sql_outbox_without_re
     assert live.get("generation_broker_state") == "attempting"
 
     monkeypatch.setattr(app.state.fake_redis, "hset", original_hset)
+    monkeypatch.setattr(job_operations, "mark_generation_dispatched", original_marker)
     db_engine_module = importlib.import_module("app.db.engine")
     monkeypatch.setattr(db_engine_module, "worker_session", test_db["session_factory"])
     replay_send = MagicMock()
@@ -537,9 +593,9 @@ async def test_generate_compensation_preserves_concurrent_refine_increment(
         persisted_user = await session.get(User, verified_user.id)
         persisted_user.script_refine_pending = 1.5
         await session.commit()
-    original_compensate = api_routes._compensate_generation_dispatch
+    original_refund = job_operations.refund_generation
 
-    async def interleave_refine(db, **kwargs):
+    async def interleave_refine(db, *args, **kwargs):
         async with test_db["session_factory"]() as session:
             await session.execute(
                 update(User)
@@ -547,9 +603,8 @@ async def test_generate_compensation_preserves_concurrent_refine_increment(
                 .values(script_refine_pending=User.script_refine_pending + 0.5)
             )
             await session.commit()
-        await original_compensate(db, **kwargs)
+        return await original_refund(db, *args, **kwargs)
 
-    monkeypatch.setattr(api_routes, "_compensate_generation_dispatch", interleave_refine)
     app.state.dispatch_pipeline.side_effect = RuntimeError("broker unavailable")
 
     response = await client.post(
@@ -558,7 +613,13 @@ async def test_generate_compensation_preserves_concurrent_refine_increment(
         json={"topic": "Tema valido para lock de refino", "style": "educational", "duration_target": 30},
     )
 
-    assert response.status_code == 503
+    assert response.status_code == 202
+    async with test_db["session_factory"]() as session:
+        dispatch_id = (await session.execute(select(JobDispatch.id))).scalar_one()
+    publish_result = await _run_background_dispatch(test_db, dispatch_id, monkeypatch)
+    assert publish_result["outcome"] == "send_failed"
+    monkeypatch.setattr(job_operations, "refund_generation", interleave_refine)
+    await worker_tasks._reconcile_undispatched_job_operations_async()
     async with test_db["session_factory"]() as session:
         persisted_user = await session.get(User, verified_user.id)
         job = (await session.execute(select(Job).where(Job.user_id == verified_user.id))).scalar_one()
@@ -567,6 +628,7 @@ async def test_generate_compensation_preserves_concurrent_refine_increment(
     assert job.refine_credit_cost == 1
     assert job.generation_refunded_at is not None
 
+    monkeypatch.setattr(job_operations, "refund_generation", original_refund)
     async with test_db["session_factory"]() as session:
         replay = await job_operations.refund_generation(
             session,
@@ -633,17 +695,21 @@ async def test_render_marker_failure_after_broker_acceptance_does_not_refund(
     job = await job_factory(status="completed", pending_credits=1.5)
     (storage_dir / "jobs" / str(job.id)).mkdir(parents=True)
 
-    original_marker = api_routes.mark_rerender_dispatched
+    original_marker = job_operations.mark_rerender_dispatched
 
     async def fail_marker(*_args, **_kwargs):
         raise RuntimeError("database unavailable after dispatch")
 
-    monkeypatch.setattr(api_routes, "mark_rerender_dispatched", fail_marker)
+    monkeypatch.setattr(job_operations, "mark_rerender_dispatched", fail_marker)
     monkeypatch.setattr(api_routes, "_send_admin_alert", lambda *_args, **_kwargs: None)
 
     response = await client.post(f"/api/v1/jobs/{job.id}/render", headers=auth_headers(verified_user))
 
     assert response.status_code == 200
+    async with test_db["session_factory"]() as session:
+        dispatch_id = (await session.execute(select(JobDispatch.id).where(JobDispatch.job_id == job.id))).scalar_one()
+    with pytest.raises(RuntimeError, match="database unavailable after dispatch"):
+        await _run_background_dispatch(test_db, dispatch_id, monkeypatch)
     db_session.expire_all()
     persisted_job = await db_session.get(Job, job.id)
     persisted_user = await db_session.get(User, verified_user.id)
@@ -657,7 +723,7 @@ async def test_render_marker_failure_after_broker_acceptance_does_not_refund(
 
     persisted_job.rerender_debited_at = datetime.now(timezone.utc) - timedelta(hours=7)
     await db_session.commit()
-    monkeypatch.setattr(api_routes, "mark_rerender_dispatched", original_marker)
+    monkeypatch.setattr(job_operations, "mark_rerender_dispatched", original_marker)
     db_engine_module = importlib.import_module("app.db.engine")
     monkeypatch.setattr(db_engine_module, "worker_session", test_db["session_factory"])
 
@@ -691,6 +757,7 @@ async def test_rerender_double_marker_failure_backfills_from_sql_outbox_without_
     async def fail_db_marker(*_args, **_kwargs):
         raise RuntimeError("database marker unavailable")
 
+    original_marker = job_operations.mark_rerender_dispatched
     original_hset = app.state.fake_redis.hset
 
     def fail_accepted_hset(key: str, mapping: dict):
@@ -698,13 +765,17 @@ async def test_rerender_double_marker_failure_backfills_from_sql_outbox_without_
             raise RuntimeError("redis acceptance marker unavailable")
         return original_hset(key, mapping)
 
-    monkeypatch.setattr(api_routes, "mark_rerender_dispatched", fail_db_marker)
+    monkeypatch.setattr(job_operations, "mark_rerender_dispatched", fail_db_marker)
     monkeypatch.setattr(api_routes, "_send_admin_alert", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(app.state.fake_redis, "hset", fail_accepted_hset)
 
     response = await client.post(f"/api/v1/jobs/{job.id}/render", headers=auth_headers(verified_user))
 
     assert response.status_code == 200
+    async with test_db["session_factory"]() as session:
+        dispatch_id = (await session.execute(select(JobDispatch.id).where(JobDispatch.job_id == job.id))).scalar_one()
+    with pytest.raises(RuntimeError, match="database marker unavailable"):
+        await _run_background_dispatch(test_db, dispatch_id, monkeypatch)
     db_session.expire_all()
     persisted = await db_session.get(Job, job.id)
     persisted.rerender_debited_at = datetime.now(timezone.utc) - timedelta(hours=7)
@@ -714,6 +785,7 @@ async def test_rerender_double_marker_failure_backfills_from_sql_outbox_without_
     assert live.get("rerender_broker_state") == "attempting"
 
     monkeypatch.setattr(app.state.fake_redis, "hset", original_hset)
+    monkeypatch.setattr(job_operations, "mark_rerender_dispatched", original_marker)
     db_engine_module = importlib.import_module("app.db.engine")
     monkeypatch.setattr(db_engine_module, "worker_session", test_db["session_factory"])
     result = await worker_tasks._reconcile_undispatched_job_operations_async()
@@ -743,20 +815,25 @@ async def test_render_failed_dispatch_and_failed_refund_remains_reconcilable(
 ):
     job = await job_factory(status="completed", pending_credits=1.5)
     (storage_dir / "jobs" / str(job.id)).mkdir(parents=True)
-    original_refund = api_routes.refund_rerender
+    original_refund = job_operations.refund_rerender
 
     async def fail_refund(*_args, **_kwargs):
         raise RuntimeError("database unavailable during refund")
 
-    monkeypatch.setattr(api_routes, "refund_rerender", fail_refund)
+    monkeypatch.setattr(job_operations, "refund_rerender", fail_refund)
     app.state.rerender_task.delay.side_effect = RuntimeError("broker unavailable")
 
     response = await client.post(f"/api/v1/jobs/{job.id}/render", headers=auth_headers(verified_user))
 
-    assert response.status_code == 503
-    assert "estornado" not in response.json()["detail"].lower()
+    assert response.status_code == 200
+    async with test_db["session_factory"]() as session:
+        dispatch_id = (await session.execute(select(JobDispatch.id).where(JobDispatch.job_id == job.id))).scalar_one()
+    publish_result = await _run_background_dispatch(test_db, dispatch_id, monkeypatch)
+    assert publish_result["outcome"] == "send_failed"
+    with pytest.raises(RuntimeError, match="database unavailable during refund"):
+        await worker_tasks._reconcile_undispatched_job_operations_async()
     live = app.state.fake_redis.hgetall(f"job:{job.id}")
-    assert live.get("status") == "refund_pending"
+    assert live.get("rerender_broker_state") == "attempting"
     assert "rerender_broker_accepted_operation_id" not in live
     db_session.expire_all()
     persisted_job = await db_session.get(Job, job.id)
@@ -767,7 +844,7 @@ async def test_render_failed_dispatch_and_failed_refund_remains_reconcilable(
 
     persisted_job.rerender_debited_at = datetime.now(timezone.utc) - timedelta(hours=7)
     await db_session.commit()
-    monkeypatch.setattr(api_routes, "refund_rerender", original_refund)
+    monkeypatch.setattr(job_operations, "refund_rerender", original_refund)
     app.state.rerender_task.delay.side_effect = None
     db_engine_module = importlib.import_module("app.db.engine")
     monkeypatch.setattr(db_engine_module, "worker_session", test_db["session_factory"])

@@ -3,11 +3,14 @@ import json
 import logging
 import math
 import shutil
+import threading
 import time
 import uuid
 from collections import defaultdict
+from concurrent.futures import Future
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Awaitable, Callable, Hashable, TypeVar
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
@@ -60,13 +63,17 @@ from app.services.audio_uploads import (
     write_limited_audio,
 )
 from app.services.credit_ledger import set_credit_ledger_context
-from app.services.dispatch_outbox import DispatchPayload, create_dispatch, publish_dispatch
+from app.services.dispatch_outbox import (
+    DISPATCH_KICK_TTL_SECONDS,
+    DispatchPayload,
+    create_dispatch,
+    dispatch_kick_key,
+    release_owned_dispatch_kick,
+)
 from app.services.job_operations import (
     InsufficientCredits,
     InvalidJobOperation,
     begin_rerender,
-    mark_generation_dispatched,
-    mark_rerender_dispatched,
     refund_generation,
     refund_rerender,
     request_generation_cancel,
@@ -84,8 +91,8 @@ from app.utils.files import bytes_to_gb, cleanup_job_dir, get_job_dir, path_size
 from app.utils.locks import get_lock
 from app.utils.media_url import sign_media_url
 from app.utils.ratelimit import client_ip
-from app.worker.execution_routing import build_execution_routing_dependencies, execution_queue
-from app.worker.tasks import _send_admin_alert, dispatch_pipeline
+from app.worker.execution_routing import DISPATCH_QUEUE
+from app.worker.tasks import _send_admin_alert, kick_job_dispatch
 
 logger = logging.getLogger(__name__)
 limiter = Limiter(key_func=client_ip)
@@ -94,6 +101,116 @@ _redis = get_redis()
 
 _ADMIN_DASHBOARD_RANGES = {"7d": 7, "30d": 30, "90d": 90}
 _ANALYTICS_NICHES = {"curiosidades", "religioso", "motivacional", "financas", "historias", "humor", "drama"}
+
+_T = TypeVar("_T")
+
+
+def _schedule_dispatch_kick(dispatch_id: uuid.UUID) -> str:
+    """Best-effort fast signal; the SQL outbox and Beat reconciler stay authoritative."""
+    token = str(uuid.uuid4())
+    key = dispatch_kick_key(dispatch_id)
+    acquired = False
+    try:
+        acquired = bool(
+            _redis.set(
+                key,
+                token,
+                nx=True,
+                ex=DISPATCH_KICK_TTL_SECONDS,
+            )
+        )
+        if not acquired:
+            return "coalesced"
+        kick_job_dispatch.apply_async(
+            args=(str(dispatch_id), token),
+            queue=DISPATCH_QUEUE,
+        )
+        return "scheduled"
+    except Exception:  # noqa: BLE001 - periodic reconciliation replays the durable row
+        if acquired:
+            release_owned_dispatch_kick(_redis, dispatch_id, token)
+        logger.critical("Falha ao sinalizar dispatch duravel id=%s", dispatch_id, exc_info=True)
+        return "pending"
+
+
+class _AsyncSnapshotCache:
+    """Short-lived, cross-event-loop-safe async single-flight cache.
+
+    ``asyncio.Lock`` and ``asyncio.Future`` instances can become bound to the
+    loop that first uses them.  The API test suite intentionally creates more
+    than one event loop, so coordination lives in thread-safe primitives and
+    each waiter wraps the shared future in its own current loop.
+    """
+
+    def __init__(self, ttl_seconds: float):
+        self._ttl_seconds = ttl_seconds
+        self._lock = threading.Lock()
+        self._entries: dict[Hashable, tuple[float, object]] = {}
+        self._inflight: dict[Hashable, Future] = {}
+
+    async def get(self, key: Hashable, loader: Callable[[], Awaitable[_T]]) -> _T:
+        now = time.monotonic()
+        owner = False
+        with self._lock:
+            # Test fixtures create fresh engines/Redis clients. Pruning expired
+            # scopes keeps that isolation without weakening the production hit.
+            for stale_key, (expires_at, _) in list(self._entries.items()):
+                if expires_at <= now:
+                    self._entries.pop(stale_key, None)
+
+            cached = self._entries.get(key)
+            if cached is not None:
+                return cached[1]  # type: ignore[return-value]
+
+            shared = self._inflight.get(key)
+            if shared is None:
+                shared = Future()
+                self._inflight[key] = shared
+                owner = True
+
+        if not owner:
+            # One request being cancelled must not cancel the load shared by
+            # all other requests waiting for the same snapshot.
+            return await asyncio.shield(asyncio.wrap_future(shared))
+
+        try:
+            value = await loader()
+        except BaseException as exc:
+            with self._lock:
+                self._inflight.pop(key, None)
+            shared.set_exception(exc)
+            raise
+
+        with self._lock:
+            self._entries[key] = (time.monotonic() + self._ttl_seconds, value)
+            self._inflight.pop(key, None)
+        shared.set_result(value)
+        return value
+
+    def clear(self) -> None:
+        """Clear completed snapshots (used by focused tests)."""
+        with self._lock:
+            self._entries.clear()
+
+
+_QUEUE_SNAPSHOT_CACHE = _AsyncSnapshotCache(ttl_seconds=2.0)
+
+
+def _redis_hgetall_many(job_ids: list[str]) -> dict[str, dict]:
+    """Fetch job hashes in one Redis round-trip when pipelines are available."""
+    if not job_ids:
+        return {}
+
+    pipeline_factory = getattr(_redis, "pipeline", None)
+    if not callable(pipeline_factory):
+        # Small in-memory fakes and older adapters keep the previous behavior.
+        return {job_id: _redis.hgetall(f"job:{job_id}") for job_id in job_ids}
+
+    pipeline = pipeline_factory(transaction=False)
+    for job_id in job_ids:
+        pipeline.hgetall(f"job:{job_id}")
+    payloads = pipeline.execute()
+    return {job_id: (payload or {}) for job_id, payload in zip(job_ids, payloads, strict=True)}
 
 
 def _validate_audio_upload(content_type: str | None, filename: str | None, size: int, max_mb: int = 50) -> str:
@@ -172,7 +289,8 @@ def _empty_daily_series(days: int, now: datetime) -> dict[str, float]:
 def _ensure_storage_ready() -> None:
     settings.STORAGE_DIR.mkdir(parents=True, exist_ok=True)
     usage = shutil.disk_usage(settings.STORAGE_DIR)
-    if usage.free < 5 * 1024**3:
+    required_free = settings.DISK_RESERVE_BYTES + settings.JOB_DISK_HEADROOM_BYTES
+    if usage.free < required_free:
         raise HTTPException(status_code=503, detail=ErrorMessages.DISK_FULL)
 
 
@@ -822,93 +940,13 @@ async def generate(
                 ),
             )
 
-        def _publish_generation(_dispatch: JobDispatch, *, task_id: str) -> None:
-            payload = _dispatch.payload
-            dispatch_pipeline(
+        kick_outcome = _schedule_dispatch_kick(dispatch_id)
+        if kick_outcome != "scheduled":
+            logger.warning(
+                "Geracao persistida aguardando publicador duravel job=%s outcome=%s",
                 job_id,
-                payload["topic"],
-                payload["style"],
-                payload["duration_target"],
-                template_id=payload.get("template_id") or "stock_narration",
-                voice_provider=payload.get("voice_provider") or "edge",
-                voice_config=payload.get("voice_config"),
-                trend_context=payload.get("trend_context"),
-                narration_mode=payload.get("narration_mode") or "single",
-                sfx_enabled=payload.get("sfx_enabled"),
-                music_enabled=payload.get("music_enabled"),
-                custom_script=bool(payload.get("custom_script")),
-                dispatch_id=str(dispatch_id),
-                task_id=task_id,
-                execution_target=_dispatch.execution_target,
+                kick_outcome,
             )
-
-        try:
-            publish_outcome = await publish_dispatch(
-                db,
-                dispatch_id,
-                send=_publish_generation,
-                routing=build_execution_routing_dependencies(_redis, settings),
-            )
-        except Exception:  # noqa: BLE001 - durable pending outbox is reconciled with the same operation claim
-            await db.rollback()
-            publish_outcome = "pending"
-            logger.critical("Falha apos preparar outbox de geracao job=%s", job_id, exc_info=True)
-
-        if publish_outcome == "send_failed":
-            compensation = await _compensate_generation_dispatch(
-                db,
-                job_id=job_uuid,
-                cap_key=cap_key,
-                quota_reserved=quota_reserved,
-                credit_cost=credit_cost,
-                error=RuntimeError("broker send failed"),
-                dispatch_id=dispatch_id,
-            )
-            if compensation == "accepted_or_completed":
-                return {"job_id": job_id, "status": "queued", "credit_cost": credit_cost}
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "Nao foi possivel iniciar a geracao agora. Seu credito foi estornado, tente novamente em instantes."
-                    if compensation in {"refunded", "already_refunded"}
-                    else "Nao foi possivel iniciar a geracao agora. O estorno ficou pendente para reconciliacao."
-                ),
-            )
-
-        if publish_outcome == "published":
-            try:
-                _redis.hset(
-                    f"job:{job_id}",
-                    mapping={
-                        "generation_broker_accepted_at": datetime.now(timezone.utc).isoformat(),
-                        "generation_broker_state": "accepted",
-                    },
-                )
-            except Exception:  # noqa: BLE001 - the SQL outbox is the durable broker evidence
-                logger.critical("Falha ao espelhar aceite do broker no Redis job=%s", job_id, exc_info=True)
-        else:
-            logger.warning("Geracao aguardando replay do outbox job=%s outcome=%s", job_id, publish_outcome)
-
-        if publish_outcome in {"published", "claimed"}:
-            try:
-                await mark_generation_dispatched(db, job_uuid)
-                await db.commit()
-            except Exception as exc:  # noqa: BLE001 - accepted work must never be refunded
-                await db.rollback()
-                logger.critical(
-                    "Broker aceitou geracao mas marker falhou job=%s user=%s; worker deve autocurar",
-                    job_id,
-                    user.id,
-                    exc_info=True,
-                )
-                try:
-                    await asyncio.to_thread(
-                        _send_admin_alert,
-                        "ClipIA - marker de dispatch da geracao falhou",
-                        f"job_id={job_id} user_id={user.id} error={exc!r}. Broker aceitou; nao estornar.",
-                    )
-                except Exception:  # noqa: BLE001
-                    logger.exception("Falha ao enviar alerta de marker job=%s", job_id)
 
         if is_ai_video:
             logger.warning(
@@ -1110,7 +1148,7 @@ async def get_job(
     """Retrieve job details."""
     job = await get_owned_job(db, user, job_id)
     job_id = str(job.id)
-    data = _redis.hgetall(f"job:{job_id}")
+    data = await asyncio.to_thread(_redis.hgetall, f"job:{job_id}")
     if not data:
         raise not_found_error()
     return JobStatus(
@@ -1989,7 +2027,7 @@ async def render_video(
             await db.rollback()
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-        from app.worker.tasks import _update_rerender_terminal, task_rerender_video
+        from app.worker.tasks import _update_rerender_terminal
 
         try:
             # Generation cancellation is a separate operation. Only a valid,
@@ -2044,104 +2082,14 @@ async def render_video(
                 ),
             )
 
-        def _publish_rerender(_dispatch: JobDispatch, *, task_id: str) -> None:
-            task_rerender_video.apply_async(
-                args=(job_id, str(operation_id), str(_dispatch.id), task_id),
-                task_id=task_id,
-                queue=execution_queue(_dispatch.execution_target, settings),
-            )
-
-        try:
-            publish_outcome = await publish_dispatch(
-                db,
-                dispatch_id,
-                send=_publish_rerender,
-                routing=build_execution_routing_dependencies(_redis, settings),
-            )
-        except Exception:  # noqa: BLE001 - durable pending outbox will be replayed
-            await db.rollback()
-            publish_outcome = "pending"
-            logger.critical("Falha apos preparar outbox do rerender job=%s op=%s", job_id, operation_id, exc_info=True)
-
-        if publish_outcome == "send_failed":
-            compensation = await _compensate_rerender_dispatch(
-                db,
-                job_id=job_uuid,
-                operation_id=operation_id,
-                dispatch_id=dispatch_id,
-            )
-            if compensation == "accepted_or_completed":
-                return {"status": "rendering", "message": "Re-render iniciado com edicoes atuais."}
-            if compensation in {"refunded", "already_refunded", "refund_pending"}:
-                try:
-                    _update_rerender_terminal(
-                        job_id,
-                        str(operation_id),
-                        status="completed" if compensation != "refund_pending" else "refund_pending",
-                        error="" if compensation != "refund_pending" else "Estorno persistente pendente.",
-                        detail=(
-                            "Re-render nao pode ser enfileirado; credito estornado."
-                            if compensation != "refund_pending"
-                            else "Re-render nao foi enfileirado; estorno pendente para reconciliacao."
-                        ),
-                        broker_state="failed",
-                    )
-                except Exception:  # noqa: BLE001 - DB remains authoritative
-                    logger.exception("Falha ao publicar compensation Redis rerender job=%s", job_id)
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "Nao foi possivel iniciar o re-render agora. Seu credito foi estornado, tente novamente."
-                    if compensation in {"refunded", "already_refunded"}
-                    else "Nao foi possivel iniciar o re-render agora. O estorno ficou pendente para reconciliacao."
-                ),
-            )
-
-        if publish_outcome == "published":
-            try:
-                _redis.hset(
-                    f"job:{job_id}",
-                    mapping={
-                        "rerender_broker_accepted_at": datetime.now(timezone.utc).isoformat(),
-                        "rerender_broker_accepted_operation_id": str(operation_id),
-                        "rerender_broker_state": "accepted",
-                    },
-                )
-            except Exception:  # noqa: BLE001 - SQL outbox is authoritative
-                logger.critical(
-                    "Falha ao espelhar aceite Redis job=%s op=%s",
-                    job_id,
-                    operation_id,
-                    exc_info=True,
-                )
-        else:
+        kick_outcome = _schedule_dispatch_kick(dispatch_id)
+        if kick_outcome != "scheduled":
             logger.warning(
-                "Rerender aguardando replay do outbox job=%s op=%s outcome=%s",
+                "Rerender persistido aguardando publicador duravel job=%s op=%s outcome=%s",
                 job_id,
                 operation_id,
-                publish_outcome,
+                kick_outcome,
             )
-
-        if publish_outcome in {"published", "claimed"}:
-            try:
-                if await mark_rerender_dispatched(db, job_uuid, operation_id):
-                    await db.commit()
-            except Exception as exc:  # noqa: BLE001 - broker accepted; worker claim self-heals marker
-                await db.rollback()
-                logger.critical(
-                    "Broker aceitou rerender mas marker falhou job=%s op=%s; worker deve autocurar",
-                    job_id,
-                    operation_id,
-                    exc_info=True,
-                )
-                try:
-                    await asyncio.to_thread(
-                        _send_admin_alert,
-                        "ClipIA - marker de dispatch do rerender falhou",
-                        f"job_id={job_id} operation_id={operation_id} error={exc!r}. Nao estornar.",
-                    )
-                except Exception:  # noqa: BLE001
-                    logger.exception("Falha ao enviar alerta de marker do rerender job=%s", job_id)
 
     return {
         "status": "rendering",
@@ -2255,29 +2203,33 @@ async def list_jobs(
     # "queued" durante todo o processamento, entao ele lista os candidatos; o
     # Redis diz quem segue ativo de verdade (o job rodando tambem conta na fila).
     # Lazy: so paga o custo quando o usuario tem job aguardando.
-    live_queue: list | None = None
+    live_queue: tuple | None = None
+
+    async def _load_live_queue() -> tuple:
+        q = await db.execute(
+            select(Job.id, Job.created_at).where(Job.status == "queued").order_by(Job.created_at).limit(200)
+        )
+        rows = q.all()
+        live_map = await asyncio.to_thread(_redis_hgetall_many, [str(jid) for jid, _ in rows])
+        active_created_at = []
+        for jid, jcreated in rows:
+            live = live_map.get(str(jid))
+            live_status = live.get("status") if live else None
+            # sem hash = ainda nem comecou (na fila); ativos seguem na conta
+            if live_status in (None, "", "queued", "processing", "rendering"):
+                active_created_at.append(jcreated)
+        return tuple(active_created_at)
 
     async def _queue_ahead_of(created_at) -> int | None:
         nonlocal live_queue
         if created_at is None:
             return None
         if live_queue is None:
-            q = await db.execute(
-                select(Job.id, Job.created_at).where(Job.status == "queued").order_by(Job.created_at).limit(200)
-            )
-            rows = q.all()
-
-            def _live_statuses() -> dict:
-                return {str(jid): _redis.hgetall(f"job:{jid}") for jid, _ in rows}
-
-            live_map = await asyncio.to_thread(_live_statuses)  # ate 200 hgetall fora do event loop
-            live_queue = []
-            for jid, jcreated in rows:
-                live = live_map.get(str(jid))
-                live_status = live.get("status") if live else None
-                # sem hash = ainda nem comecou (na fila); ativos seguem na conta
-                if live_status in (None, "", "queued", "processing", "rendering"):
-                    live_queue.append(jcreated)
+            # Sessions in production share the same engine and Redis client, so
+            # all dashboards reuse this two-second snapshot. Tests create fresh
+            # dependencies, which naturally receive an isolated cache scope.
+            cache_scope = (id(db.get_bind()), id(_redis))
+            live_queue = await _QUEUE_SNAPSHOT_CACHE.get(cache_scope, _load_live_queue)
         return sum(1 for other in live_queue if other and other < created_at)
 
     def _collect_live_sync() -> dict[str, dict]:
@@ -2286,10 +2238,12 @@ async def list_jobs(
         output_dir = Path(settings.STORAGE_DIR) / "output"
         jobs_dir = Path(settings.STORAGE_DIR) / "jobs"
         collected: dict[str, dict] = {}
+        job_ids = [str(j.id) for j in jobs]
+        redis_by_job = _redis_hgetall_many(job_ids)
         for j in jobs:
             jid = str(j.id)
             collected[jid] = {
-                "redis": _redis.hgetall(f"job:{jid}"),
+                "redis": redis_by_job.get(jid, {}),
                 "has_video": bool(j.video_url) or (output_dir / f"{jid}.mp4").exists(),
                 "has_script": (jobs_dir / jid / "script.json").exists(),
                 "has_thumb": (output_dir / f"{jid}.jpg").exists(),

@@ -1,4 +1,5 @@
 import asyncio
+import importlib
 import io
 import json
 import threading
@@ -14,6 +15,7 @@ from typing import Any
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import Job, JobDispatch, User
@@ -22,7 +24,9 @@ from app.worker import tasks as worker_tasks
 from app.worker.celery_app import celery_app
 from app.worker.execution_routing import (
     ExecutionRoutingDependencies,
+    _release_owned_routing_cycle,
     choose_execution_target,
+    choose_execution_target_coalesced,
     ensure_dispatch_execution_target,
     execution_queue,
 )
@@ -38,6 +42,37 @@ class HeartbeatRedis:
 
     def ttl(self, _key: str) -> int:
         return self.current_ttl
+
+
+class CoordinatedRedis:
+    def __init__(self) -> None:
+        self.values: dict[str, str] = {}
+        self.expirations: dict[str, int] = {}
+        self.lock = threading.Lock()
+
+    def get(self, key: str) -> str | None:
+        with self.lock:
+            return self.values.get(key)
+
+    def ttl(self, key: str) -> int:
+        with self.lock:
+            if key not in self.values:
+                return -2
+            return self.expirations.get(key, -1)
+
+    def set(self, key: str, value: str, *, nx: bool = False, ex: int | None = None) -> bool | None:
+        with self.lock:
+            if nx and key in self.values:
+                return None
+            self.values[key] = value
+            if ex is not None:
+                self.expirations[key] = ex
+            return True
+
+    def delete(self, key: str) -> None:
+        with self.lock:
+            self.values.pop(key, None)
+            self.expirations.pop(key, None)
 
 
 class MonotonicClock:
@@ -59,9 +94,20 @@ def routing_settings(**overrides: object) -> SimpleNamespace:
         "DESKTOP_HEARTBEAT_POLL_SECONDS": 30,
         "RENDER_DESKTOP_QUEUE": "render.desktop",
         "RENDER_NOTEBOOK_QUEUE": "render.notebook",
+        "GIT_SHA": "candidate-revision",
     }
     values.update(overrides)
     return SimpleNamespace(**values)
+
+
+def desktop_heartbeat(*, revision: str = "candidate-revision") -> dict[str, object]:
+    return {
+        "target": "desktop",
+        "role": "render",
+        "queue": "render.desktop",
+        "revision": revision,
+        "hostname": "render-pc",
+    }
 
 
 def routing_dependencies(
@@ -82,7 +128,7 @@ def routing_dependencies(
 
 
 def test_fresh_desktop_heartbeat_selects_desktop_without_wake_or_wait() -> None:
-    redis_client = HeartbeatRedis({"target": "desktop", "hostname": "render-pc"}, ttl=75)
+    redis_client = HeartbeatRedis(desktop_heartbeat(), ttl=75)
     wake_calls: list[bool] = []
     waits: list[float] = []
 
@@ -99,7 +145,7 @@ def test_fresh_desktop_heartbeat_selects_desktop_without_wake_or_wait() -> None:
 
 
 def test_stale_desktop_heartbeat_sends_one_wake_and_waits_no_more_than_timeout() -> None:
-    redis_client = HeartbeatRedis({"target": "desktop", "hostname": "render-pc"}, ttl=-1)
+    redis_client = HeartbeatRedis(desktop_heartbeat(), ttl=-1)
     wake_calls: list[bool] = []
     waits: list[float] = []
     clock = MonotonicClock()
@@ -178,7 +224,7 @@ def test_desktop_heartbeat_that_appears_after_wake_is_selected() -> None:
     def wait(seconds: float) -> None:
         waits.append(seconds)
         clock.advance(seconds)
-        redis_client.payload = json.dumps({"target": "desktop", "hostname": "render-pc"})
+        redis_client.payload = json.dumps(desktop_heartbeat())
         redis_client.current_ttl = 90
 
     target = choose_execution_target(
@@ -192,6 +238,82 @@ def test_desktop_heartbeat_that_appears_after_wake_is_selected() -> None:
     assert target == "desktop"
     assert wake_calls == [True]
     assert waits == [30]
+
+
+def test_desktop_heartbeat_from_a_different_release_falls_back_to_notebook() -> None:
+    redis_client = HeartbeatRedis(desktop_heartbeat(revision="previous-revision"), ttl=75)
+
+    target = choose_execution_target(
+        redis_client,
+        lambda: False,
+        lambda _seconds: None,
+        routing_settings(),
+    )
+
+    assert target == "notebook"
+
+
+def test_offline_dispatches_reuse_one_global_wol_fallback_cycle() -> None:
+    redis_client = CoordinatedRedis()
+    clock = MonotonicClock()
+    wakes: list[bool] = []
+    waits: list[float] = []
+
+    def wait(seconds: float) -> None:
+        waits.append(seconds)
+        clock.advance(seconds)
+
+    routing = routing_dependencies(
+        redis_client,
+        lambda: wakes.append(True),
+        wait,
+        routing_settings(DESKTOP_WAKE_TIMEOUT_SECONDS=0.2, DESKTOP_HEARTBEAT_POLL_SECONDS=0.2),
+        clock=clock,
+    )
+
+    assert choose_execution_target_coalesced(routing) == "notebook"
+    assert choose_execution_target_coalesced(routing) == "notebook"
+    assert wakes == [True]
+    assert sum(waits) == pytest.approx(0.2)
+
+
+def test_two_dispatch_drainers_share_the_same_inflight_wol_cycle() -> None:
+    redis_client = CoordinatedRedis()
+    wake_calls = 0
+    wake_lock = threading.Lock()
+
+    def wake() -> None:
+        nonlocal wake_calls
+        with wake_lock:
+            wake_calls += 1
+
+    routing = routing_dependencies(
+        redis_client,
+        wake,
+        time.sleep,
+        routing_settings(DESKTOP_WAKE_TIMEOUT_SECONDS=0.05, DESKTOP_HEARTBEAT_POLL_SECONDS=0.05),
+    )
+
+    results: list[str] = []
+    threads = [
+        threading.Thread(target=lambda: results.append(choose_execution_target_coalesced(routing))) for _ in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=1)
+
+    assert results == ["notebook", "notebook"]
+    assert wake_calls == 1
+
+
+def test_stale_cycle_owner_cannot_delete_a_newer_routing_lease() -> None:
+    redis_client = CoordinatedRedis()
+    redis_client.set("clipia:routing:cycle:revision", "new-owner", ex=30)
+
+    _release_owned_routing_cycle(redis_client, "clipia:routing:cycle:revision", "stale-owner")
+
+    assert redis_client.get("clipia:routing:cycle:revision") == "new-owner"
 
 
 def test_execution_queue_uses_exact_target_queue_names() -> None:
@@ -388,7 +510,7 @@ async def test_publish_persists_route_before_the_broker_callback(
         dispatch.id,
         send=lambda routed, *, task_id: observed.append((routed.execution_target, routed.route_decided_at)),
         routing=routing_dependencies(
-            HeartbeatRedis({"target": "desktop", "hostname": "render-pc"}, ttl=60),
+            HeartbeatRedis(desktop_heartbeat(), ttl=60),
             lambda: (_ for _ in ()).throw(AssertionError("fresh heartbeat must not wake desktop")),
             lambda _seconds: (_ for _ in ()).throw(AssertionError("fresh heartbeat must not wait")),
             routing_settings(),
@@ -448,21 +570,22 @@ def test_rerender_routes_to_persisted_queue(monkeypatch: pytest.MonkeyPatch) -> 
     assert calls[0]["queue"] == "render.notebook"
 
 
-def test_beat_reconcile_and_cleanup_work_is_routed_to_control_queue() -> None:
+def test_dispatch_work_is_isolated_from_beat_and_control_queue() -> None:
     control_tasks = {
         "cleanup_old_jobs",
         "cleanup_orphan_files",
-        "reconcile_undispatched_job_operations",
         "drain_refine_balance_outbox",
         "reconcile_payment_checkout_dispatches",
         "reconcile_credit_ledger",
     }
 
     assert celery_app.conf.task_default_queue == "control"
-    for entry in celery_app.conf.beat_schedule.values():
-        assert entry["options"]["queue"] == "control"
     for task_name in control_tasks:
         assert celery_app.conf.task_routes[task_name]["queue"] == "control"
+    for task_name in {"kick_job_dispatch", "reconcile_undispatched_job_operations"}:
+        assert celery_app.conf.task_routes[task_name]["queue"] == "dispatch"
+    assert celery_app.conf.beat_schedule["publish-beat-heartbeat"]["options"]["queue"] == "control"
+    assert celery_app.conf.beat_schedule["reconcile-undispatched-job-operations"]["options"]["queue"] == "dispatch"
 
 
 def test_rerender_route_has_no_unrouted_delay_fallback() -> None:
@@ -543,3 +666,201 @@ async def test_concurrent_publishers_share_one_transactional_route_decision(
     assert sorted(outcomes) == ["busy", "published"]
     assert wake_calls == 1
     assert wait_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_one_offline_cycle_publishes_one_hundred_pending_dispatches_once(
+    test_db: dict[str, Any],
+    verified_user: User,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatch_ids: list[uuid.UUID] = []
+    async with test_db["session_factory"]() as setup:
+        for index in range(100):
+            job = Job(
+                user_id=verified_user.id,
+                topic=f"Burst {index}",
+                style="educational",
+                duration_target=30,
+                template_id="stock_narration",
+                credit_cost=1,
+                status="queued",
+            )
+            setup.add(job)
+            await setup.flush()
+            dispatch = await create_dispatch(
+                setup,
+                job_id=job.id,
+                operation_id=job.id,
+                kind="generation",
+                payload=DispatchPayload(
+                    topic=job.topic,
+                    style=job.style,
+                    duration_target=job.duration_target,
+                ),
+                debited_credits=1,
+                refine_debited=0,
+                pending_credits_snapshot=0,
+            )
+            dispatch_ids.append(dispatch.id)
+        await setup.commit()
+
+    db_engine_module = importlib.import_module("app.db.engine")
+    monkeypatch.setattr(db_engine_module, "worker_session", test_db["session_factory"])
+    sent: list[uuid.UUID] = []
+    monkeypatch.setattr(
+        worker_tasks,
+        "_send_job_dispatch_message",
+        lambda dispatch, *, task_id: sent.append(dispatch.id),
+    )
+    redis_client = CoordinatedRedis()
+    clock = MonotonicClock()
+    wakes: list[bool] = []
+
+    def wait(seconds: float) -> None:
+        clock.advance(seconds)
+
+    result = await worker_tasks._publish_pending_job_dispatches_async(
+        dispatch_ids[0],
+        routing=routing_dependencies(
+            redis_client,
+            lambda: wakes.append(True),
+            wait,
+            routing_settings(DESKTOP_WAKE_TIMEOUT_SECONDS=0.2, DESKTOP_HEARTBEAT_POLL_SECONDS=0.2),
+            clock=clock,
+        ),
+    )
+
+    async with test_db["session_factory"]() as verification:
+        persisted = (
+            (await verification.execute(select(JobDispatch).where(JobDispatch.id.in_(dispatch_ids)))).scalars().all()
+        )
+    assert result == {
+        "dispatch_id": str(dispatch_ids[0]),
+        "outcome": "published",
+        "published": 100,
+        "next_dispatch_id": None,
+    }
+    assert wakes == [True]
+    assert len(sent) == len(set(sent)) == 100
+    assert all(row.state == "published" for row in persisted)
+    assert all(row.execution_target == "notebook" and row.route_decided_at is not None for row in persisted)
+    assert all(row.attempt_count == 1 and row.debited_credits == 1 for row in persisted)
+
+
+@pytest.mark.asyncio
+async def test_dispatch_created_during_wol_wait_joins_the_inflight_drain(
+    test_db: dict[str, Any],
+    verified_user: User,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def create_one(topic: str) -> uuid.UUID:
+        async with test_db["session_factory"]() as session:
+            job = Job(
+                user_id=verified_user.id,
+                topic=topic,
+                style="educational",
+                duration_target=30,
+                template_id="stock_narration",
+                credit_cost=1,
+                status="queued",
+            )
+            session.add(job)
+            await session.flush()
+            dispatch = await create_dispatch(
+                session,
+                job_id=job.id,
+                operation_id=job.id,
+                kind="generation",
+                payload=DispatchPayload(topic=topic, style="educational", duration_target=30),
+                debited_credits=1,
+                refine_debited=0,
+                pending_credits_snapshot=0,
+            )
+            await session.commit()
+            return dispatch.id
+
+    first_id = await create_one("Before wake")
+    db_engine_module = importlib.import_module("app.db.engine")
+    monkeypatch.setattr(db_engine_module, "worker_session", test_db["session_factory"])
+    sent: list[uuid.UUID] = []
+    monkeypatch.setattr(
+        worker_tasks,
+        "_send_job_dispatch_message",
+        lambda dispatch, *, task_id: sent.append(dispatch.id),
+    )
+    wait_started = threading.Event()
+
+    def wait(seconds: float) -> None:
+        wait_started.set()
+        time.sleep(seconds)
+
+    routing = routing_dependencies(
+        CoordinatedRedis(),
+        lambda: None,
+        wait,
+        routing_settings(DESKTOP_WAKE_TIMEOUT_SECONDS=0.1, DESKTOP_HEARTBEAT_POLL_SECONDS=0.1),
+    )
+    draining = asyncio.create_task(worker_tasks._publish_pending_job_dispatches_async(first_id, routing=routing))
+    assert await asyncio.to_thread(wait_started.wait, 1)
+    second_id = await create_one("During wake")
+    result = await draining
+
+    assert result["published"] == 2
+    assert set(sent) == {first_id, second_id}
+
+
+@pytest.mark.asyncio
+async def test_dispatch_created_after_drain_reuses_cooldown_without_second_wol(
+    test_db: dict[str, Any],
+    verified_user: User,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def create_one(topic: str) -> uuid.UUID:
+        async with test_db["session_factory"]() as session:
+            job = Job(
+                user_id=verified_user.id,
+                topic=topic,
+                style="educational",
+                duration_target=30,
+                template_id="stock_narration",
+                credit_cost=1,
+                status="queued",
+            )
+            session.add(job)
+            await session.flush()
+            dispatch = await create_dispatch(
+                session,
+                job_id=job.id,
+                operation_id=job.id,
+                kind="generation",
+                payload=DispatchPayload(topic=topic, style="educational", duration_target=30),
+                debited_credits=1,
+                refine_debited=0,
+                pending_credits_snapshot=0,
+            )
+            await session.commit()
+            return dispatch.id
+
+    db_engine_module = importlib.import_module("app.db.engine")
+    monkeypatch.setattr(db_engine_module, "worker_session", test_db["session_factory"])
+    monkeypatch.setattr(worker_tasks, "_send_job_dispatch_message", lambda *_args, **_kwargs: None)
+    redis_client = CoordinatedRedis()
+    clock = MonotonicClock()
+    wakes: list[bool] = []
+
+    def wait(seconds: float) -> None:
+        clock.advance(seconds)
+
+    routing = routing_dependencies(
+        redis_client,
+        lambda: wakes.append(True),
+        wait,
+        routing_settings(DESKTOP_WAKE_TIMEOUT_SECONDS=0.1, DESKTOP_HEARTBEAT_POLL_SECONDS=0.1),
+        clock=clock,
+    )
+    first_id = await create_one("First window")
+    assert (await worker_tasks._publish_pending_job_dispatches_async(first_id, routing=routing))["published"] == 1
+    second_id = await create_one("Second window")
+    assert (await worker_tasks._publish_pending_job_dispatches_async(second_id, routing=routing))["published"] == 1
+    assert wakes == [True]

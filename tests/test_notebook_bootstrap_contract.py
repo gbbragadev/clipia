@@ -111,8 +111,34 @@ def test_startup_tasks_run_without_login_and_restart() -> None:
     assert "-Triggers @($startup, $backupDaily)" in source
     assert "TASK_LOGON_PASSWORD" in source
     assert "RestartCount" in source and "RestartInterval" in source
-    for task in ("Clipia-Control", "Clipia-RenderNotebook", "Traco-Stack", "StatusPage", "Ops-Companion"):
+    for task in (
+        "Clipia-Control",
+        "Clipia-Dispatch",
+        "Clipia-Beat",
+        "Clipia-RenderNotebook",
+        "Traco-Stack",
+        "StatusPage",
+        "Ops-Companion",
+    ):
         assert task in source
+
+
+def test_startup_tasks_use_a_content_addressed_stable_service_launcher() -> None:
+    installer = read("install-startup-tasks.ps1")
+
+    assert "Join-Path $runtimeDataRoot 'ops\\service'" in installer
+    assert "@('common.ps1', 'run-service-task.ps1', 'run-data-services.ps1')" in installer
+    assert "Get-FileHash -LiteralPath $sourcePath -Algorithm SHA256" in installer
+    assert 'Join-Path $serviceOpsRoot "v1-$bundleHash"' in installer
+    assert "Join-Path $serviceVersionRoot 'manifest.json'" in installer
+    assert "Set-PrivateDirectoryTreeAcl -Path $serviceOpsRoot" in installer
+    assert "-ServiceRights 'RX'" in installer
+    assert "Assert-PlainInstallerPath -Path $launcher" in installer
+    assert "-WorkingDirectory $clipiaRoot" in installer
+    assert "-WorkingDirectory $repositoryRoot" not in installer
+    action_block = installer.split("function Register-AlwaysOnTask", 1)[1].split("$startupTasks", 1)[0]
+    assert "$launcher" in action_block
+    assert "$PSScriptRoot 'run-service-task.ps1'" not in action_block
 
 
 def test_smb_is_media_only_with_tailscale_firewall_scope() -> None:
@@ -143,6 +169,10 @@ def test_private_runtime_paths_are_explicit_and_outside_repositories() -> None:
     assert "TRACO_WEB_DATABASE_URL" in service_runner
     assert "TaskEnvironment" in service_runner
     assert "Set-ClipiaEnvironment" in service_runner
+    assert "Set-ClipiaReleaseProvenance" in service_runner
+    assert "DEPLOY_REVISION" in service_runner
+    assert "$env:GIT_SHA = $revision" in service_runner
+    assert "$env:DEPLOYED_AT = $createdAt" in service_runner
     assert "RESTORE_POSTGRES_ADMIN_URL" in service_runner
     assert "CLOUDFLARE_API_TOKEN" in service_runner
     assert "Set-ConfiguredEnvironment -All" not in service_runner
@@ -152,6 +182,9 @@ def test_private_runtime_paths_are_explicit_and_outside_repositories() -> None:
     assert "RcloneConfigPath" in read("bootstrap-notebook.ps1")
     assert "foreach ($entry in $config.Environment.GetEnumerator())" not in service_runner
     assert "-Mode StartRestore" in service_runner and "-Mode StopRestore" in service_runner
+    for runner in (service_runner, data_runner):
+        assert "-RepositoryRoots @($clipiaRoot, $tracoRoot, $statusRoot)" in runner
+        assert "Join-Path $PSScriptRoot '..\\..'" not in runner
 
     for script in ("_run-backend.ps1", "_run-worker.ps1", "_run-frontend.ps1"):
         assert "SERVICE_RUNTIME_DIR" in (ROOT / "scripts" / script).read_text(encoding="utf-8")
@@ -172,6 +205,11 @@ def test_private_runtime_paths_are_explicit_and_outside_repositories() -> None:
         "NEXT_PUBLIC_BASE_PATH",
         "NEXT_PUBLIC_ENGINE_URL",
         "NEXT_PUBLIC_MOCK",
+        "CONTROL_HEARTBEAT_KEY",
+        "DISPATCH_HEARTBEAT_KEY",
+        "NOTEBOOK_HEARTBEAT_KEY",
+        "LOCAL_WORKER_HEARTBEAT_TTL_SECONDS",
+        "LOCAL_WORKER_HEARTBEAT_POLL_SECONDS",
         "RCLONE_CONFIG",
         "RCLONE_EXE",
     ):

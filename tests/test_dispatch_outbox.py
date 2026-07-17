@@ -1,14 +1,13 @@
 import asyncio
 import uuid
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 from celery.exceptions import Ignore
 from sqlalchemy import select
 
-from app.db.models import Job, JobDispatch
+from app.db.models import Job, JobDispatch, User
 from app.services import job_operations
 from app.services.dispatch_outbox import (
     DispatchPayload,
@@ -868,13 +867,23 @@ async def test_published_unclaimed_under_budget_is_republished_with_fresh_attemp
 
 
 @pytest.mark.asyncio
-async def test_generate_debit_and_dispatch_outbox_are_persisted_before_publish(
+async def test_generate_persists_one_debit_and_kicks_dispatch_without_waiting_for_wol(
     client,
     auth_headers,
     verified_user,
     test_db,
     app,
+    monkeypatch,
 ):
+    def forbidden_routing(*_args, **_kwargs):
+        raise AssertionError("the HTTP request must not enter the WoL routing path")
+
+    monkeypatch.setattr(
+        "app.api.routes.build_execution_routing_dependencies",
+        forbidden_routing,
+        raising=False,
+    )
+
     response = await client.post(
         "/api/v1/generate",
         headers=auth_headers(verified_user),
@@ -891,41 +900,43 @@ async def test_generate_debit_and_dispatch_outbox_are_persisted_before_publish(
         },
     )
 
-    assert response.status_code == 202
+    assert response.status_code == 202, response.text
     job_id = uuid.UUID(response.json()["job_id"])
     async with test_db["session_factory"]() as session:
         dispatch = (await session.execute(select(JobDispatch).where(JobDispatch.job_id == job_id))).scalar_one()
+        user = await session.get(User, verified_user.id)
         assert dispatch.kind == "generation"
         assert dispatch.operation_id == job_id
         assert dispatch.payload["topic"] == "Outbox transacional da geracao"
         assert dispatch.payload["sfx_enabled"] is True
         assert dispatch.payload["music_enabled"] is False
         assert dispatch.payload["custom_script"] is True
-        assert dispatch.state == "published"
-        assert dispatch.published_at is not None
+        assert dispatch.state == "pending"
+        assert dispatch.published_at is None
+        assert dispatch.execution_target is None
+        assert dispatch.route_decided_at is None
+        assert user is not None and user.credits == 4
 
-    call = app.state.dispatch_pipeline.call_args
-    assert call is not None
-    assert call.kwargs["dispatch_id"] == str(dispatch.id)
-    uuid.UUID(call.kwargs["task_id"])
+    app.state.dispatch_pipeline.assert_not_called()
+    app.state.dispatch_kick.assert_called_once()
+    kick_call = app.state.dispatch_kick.call_args.kwargs
+    assert kick_call["queue"] == "dispatch"
+    assert kick_call["args"][0] == str(dispatch.id)
+    uuid.UUID(kick_call["args"][1])
 
 
 @pytest.mark.asyncio
-async def test_rerender_debit_and_dispatch_outbox_are_persisted_before_publish(
+async def test_rerender_debit_and_dispatch_outbox_are_persisted_before_background_publish(
     client,
     auth_headers,
     verified_user,
     test_db,
     job_factory,
     storage_dir,
-    monkeypatch,
+    app,
 ):
-    from app.worker import tasks as worker_tasks
-
     job = await job_factory(status="completed", pending_credits=1.5)
     (storage_dir / "jobs" / str(job.id)).mkdir(parents=True, exist_ok=True)
-    apply_async = MagicMock()
-    monkeypatch.setattr(worker_tasks, "task_rerender_video", SimpleNamespace(apply_async=apply_async))
 
     response = await client.post(
         f"/api/v1/jobs/{job.id}/render",
@@ -940,14 +951,17 @@ async def test_rerender_debit_and_dispatch_outbox_are_persisted_before_publish(
             )
         ).scalar_one()
         assert dispatch.operation_id is not None
-        assert dispatch.state == "published"
-        assert dispatch.published_at is not None
+        assert dispatch.state == "pending"
+        assert dispatch.published_at is None
+        assert dispatch.execution_target is None
+        assert dispatch.route_decided_at is None
 
-    call = apply_async.call_args
-    assert call is not None
-    assert call.kwargs["args"][:3] == (str(job.id), str(dispatch.operation_id), str(dispatch.id))
-    assert call.kwargs["args"][3] == call.kwargs["task_id"]
-    uuid.UUID(call.kwargs["task_id"])
+    app.state.rerender_task.apply_async.assert_not_called()
+    app.state.dispatch_kick.assert_called_once()
+    call = app.state.dispatch_kick.call_args.kwargs
+    assert call["queue"] == "dispatch"
+    assert call["args"][0] == str(dispatch.id)
+    uuid.UUID(call["args"][1])
 
 
 def test_duplicate_generation_consumer_is_ignored_before_expensive_work(monkeypatch):

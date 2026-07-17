@@ -21,7 +21,12 @@ services:
 
   redis:
     image: redis:7-alpine
-    command: redis-server --appendonly yes --appendfsync everysec
+    # Fila e heartbeats nao podem ser expulsos silenciosamente sob pressao.
+    # O teto preserva RAM para Postgres/WSL e falha fechado se houver vazamento.
+    command: >-
+      redis-server --appendonly yes --appendfsync everysec
+      --auto-aof-rewrite-percentage 100 --auto-aof-rewrite-min-size 64mb
+      --maxmemory 768mb --maxmemory-policy noeviction
     ports:
       - "127.0.0.1:6382:6379"
     volumes:

@@ -36,18 +36,42 @@ if (-not (Test-Path -LiteralPath $StorageRoot -PathType Container)) {
 }
 
 $storagePath = [System.IO.DirectoryInfo](Resolve-Path -LiteralPath $StorageRoot).Path
-$driveName = $storagePath.Root.Name.TrimEnd("\").TrimEnd(":")
-$drive = Get-PSDrive -Name $driveName -PSProvider FileSystem
-if ($drive.Free -lt $FreeSpaceReserve) {
-    throw "Free-space reserve breached: $($drive.Free) bytes available; $FreeSpaceReserve required"
-}
 if ([string]::IsNullOrWhiteSpace($PythonPath)) {
     $venvPython = Join-Path $root ".venv\Scripts\python.exe"
     $PythonPath = if (Test-Path -LiteralPath $venvPython) { $venvPython } else { "python" }
 }
 
-$applicationCommit = (& git -C $root rev-parse HEAD).Trim()
-if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($applicationCommit)) {
+function Resolve-ApplicationCommit {
+    $deployRevisionPath = Join-Path $root "DEPLOY_REVISION"
+    $candidates = @(
+        $env:DEPLOY_REVISION,
+        $(if (Test-Path -LiteralPath $deployRevisionPath -PathType Leaf) {
+            Get-Content -LiteralPath $deployRevisionPath -Raw
+        }),
+        $env:APP_GIT_SHA,
+        $env:GIT_SHA
+    )
+    foreach ($candidate in $candidates) {
+        $revision = ([string]$candidate).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($revision) -and $revision -ne "unknown") {
+            return $revision
+        }
+    }
+
+    $git = Get-Command git -ErrorAction SilentlyContinue
+    if ($null -ne $git) {
+        $gitOutput = & $git.Source -C $root rev-parse HEAD 2>$null
+        $gitExitCode = $LASTEXITCODE
+        $revision = ([string]($gitOutput | Select-Object -First 1)).Trim()
+        if ($gitExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($revision)) {
+            return $revision
+        }
+    }
+    return ""
+}
+
+$applicationCommit = Resolve-ApplicationCommit
+if ([string]::IsNullOrWhiteSpace($applicationCommit)) {
     throw "Unable to resolve the Clipia application commit"
 }
 $arguments = @(

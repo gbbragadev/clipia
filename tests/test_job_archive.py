@@ -600,7 +600,9 @@ def test_job_archive_migration_is_pinned_reversible_and_single_head(monkeypatch:
 
     assert migration.revision == "20260716_0002"
     assert migration.down_revision == "20260716_0001"
-    assert ScriptDirectory.from_config(Config("alembic.ini")).get_heads() == ["20260716_0002"]
+    # The archive migration remains pinned to its own predecessor; later
+    # growth/always-on branches are reconciled by the explicit merge head.
+    assert ScriptDirectory.from_config(Config("alembic.ini")).get_heads() == ["20260717_0001"]
 
     engine = sa.create_engine("sqlite:///:memory:")
     metadata = sa.MetaData()

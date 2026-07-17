@@ -38,6 +38,10 @@ def test_desktop_launcher_uses_stable_code_private_media_and_named_queue() -> No
     assert "-RuntimePath $runtimePath" in source
     assert "$null -ne $exitCode" in source
     assert "$stderrItem.Length -eq 0" in source
+    assert "Join-Path $projectRoot 'DEPLOY_REVISION'" in source
+    assert "git.exe -C $projectRoot rev-parse HEAD" in source
+    assert "$env:GIT_SHA = $revision" in source
+    assert "Nao foi possivel provar a revisao do worker desktop" in source
 
 
 def test_desktop_tasks_are_interactive_logon_and_resume_only() -> None:

@@ -8,12 +8,13 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'common.ps1')
-$repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
-$resolvedSecrets = Assert-SecretsOutsideRepository -SecretsPath $SecretsPath -RepositoryRoots @($repositoryRoot)
-$config = Import-PowerShellDataFile -LiteralPath $resolvedSecrets
+$unvalidatedSecrets = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $SecretsPath).Path)
+$config = Import-PowerShellDataFile -LiteralPath $unvalidatedSecrets
 $clipiaRoot = [string](Get-RequiredConfigValue -Config $config -Name 'ClipiaRoot')
 $tracoRoot = [string](Get-RequiredConfigValue -Config $config -Name 'TracoRoot')
 $statusRoot = [string](Get-RequiredConfigValue -Config $config -Name 'StatusPageRoot')
+$resolvedSecrets = Assert-SecretsOutsideRepository -SecretsPath $unvalidatedSecrets `
+    -RepositoryRoots @($clipiaRoot, $tracoRoot, $statusRoot)
 $dockerEnvPath = [string](Get-RequiredConfigValue -Config $config -Name 'DockerEnvPath')
 $dockerEnvPath = Assert-SecretsOutsideRepository -SecretsPath $dockerEnvPath `
     -RepositoryRoots @($clipiaRoot, $tracoRoot, $statusRoot)

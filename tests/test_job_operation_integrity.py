@@ -10,12 +10,15 @@ from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import routes as api_routes
-from app.db.models import Job, User
+from app.config import settings
+from app.db.models import Job, JobDispatch, User
 from app.services import job_operations
 from app.worker import tasks as worker_tasks
+from app.worker.execution_routing import notebook_fallback_routing_dependencies
 from tests.voice_test_support import create_job, create_test_env, run
 
 
@@ -410,6 +413,8 @@ async def test_render_route_persists_operation_clears_legacy_cancel_and_rejects_
     job_factory,
     app,
     storage_dir,
+    test_db,
+    monkeypatch,
 ):
     job = await job_factory(status="completed", pending_credits=1.5)
     (storage_dir / "jobs" / str(job.id)).mkdir(parents=True)
@@ -417,6 +422,24 @@ async def test_render_route_persists_operation_clears_legacy_cancel_and_rejects_
 
     first = await client.post(f"/api/v1/jobs/{job.id}/render", headers=auth_headers(verified_user))
     second = await client.post(f"/api/v1/jobs/{job.id}/render", headers=auth_headers(verified_user))
+    async with test_db["session_factory"]() as session:
+        dispatch = (
+            await session.execute(
+                select(JobDispatch).where(JobDispatch.job_id == job.id, JobDispatch.kind == "rerender")
+            )
+        ).scalar_one()
+        pending_job = await session.get(Job, job.id)
+        assert dispatch.state == "pending"
+        assert pending_job is not None and pending_job.rerender_state == "debited"
+
+    db_engine_module = importlib.import_module("app.db.engine")
+    monkeypatch.setattr(db_engine_module, "worker_session", test_db["session_factory"])
+    published = await worker_tasks._publish_job_dispatch_async(
+        dispatch.id,
+        routing=notebook_fallback_routing_dependencies(settings),
+    )
+    assert published["outcome"] == "published"
+
     db_session.expire_all()
     persisted_job = await db_session.get(Job, job.id)
     persisted_user = await db_session.get(User, verified_user.id)
@@ -432,10 +455,9 @@ async def test_render_route_persists_operation_clears_legacy_cancel_and_rejects_
     assert app.state.fake_redis.get(f"job:{job.id}:cancelled") is None
     live = app.state.fake_redis.hgetall(f"job:{job.id}")
     assert live["rerender_operation_id"] == str(persisted_job.rerender_operation_id)
-    app.state.rerender_task.delay.assert_called_once_with(
-        str(job.id),
-        str(persisted_job.rerender_operation_id),
-    )
+    call = app.state.rerender_task.apply_async.call_args
+    assert call.kwargs["args"][:3] == (str(job.id), str(persisted_job.rerender_operation_id), str(dispatch.id))
+    assert call.kwargs["args"][3] == call.kwargs["task_id"]
 
 
 @pytest.mark.asyncio
@@ -485,14 +507,31 @@ async def test_enqueue_failure_terminal_cannot_overwrite_new_rerender_redis(
             },
         )
 
-    monkeypatch.setattr(AsyncSession, "commit", commit_with_new_operation_after_refund)
-
     response = await client.post(f"/api/v1/jobs/{job.id}/render", headers=auth_headers(verified_user))
+
+    async with test_db["session_factory"]() as session:
+        dispatch = (
+            await session.execute(
+                select(JobDispatch).where(JobDispatch.job_id == job.id, JobDispatch.kind == "rerender")
+            )
+        ).scalar_one()
+
+    db_engine_module = importlib.import_module("app.db.engine")
+    monkeypatch.setattr(db_engine_module, "worker_session", test_db["session_factory"])
+    publish = await worker_tasks._publish_job_dispatch_async(
+        dispatch.id,
+        routing=notebook_fallback_routing_dependencies(settings),
+    )
+    assert publish["outcome"] == "send_failed"
+
+    monkeypatch.setattr(AsyncSession, "commit", commit_with_new_operation_after_refund)
+    reconciled = await worker_tasks._reconcile_undispatched_job_operations_async()
 
     db_session.expire_all()
     persisted_job = await db_session.get(Job, job.id)
     live = app.state.fake_redis.hgetall(f"job:{job.id}")
-    assert response.status_code == 503
+    assert response.status_code == 200
+    assert reconciled["dispatch_rerender_refunded"] == 1
     assert interleaved is True
     assert persisted_job.rerender_operation_id == new_operation_id
     assert persisted_job.rerender_state == "debited"
@@ -1148,6 +1187,9 @@ async def test_generate_records_generation_dispatched_after_successful_dispatch(
     db_session,
     verified_user,
     auth_headers,
+    test_db,
+    app,
+    monkeypatch,
 ):
     response = await client.post(
         "/api/v1/generate",
@@ -1157,4 +1199,24 @@ async def test_generate_records_generation_dispatched_after_successful_dispatch(
 
     assert response.status_code == 202
     job = await db_session.get(Job, uuid.UUID(response.json()["job_id"]))
+    dispatch = (
+        await db_session.execute(
+            select(JobDispatch).where(JobDispatch.job_id == job.id, JobDispatch.kind == "generation")
+        )
+    ).scalar_one()
+    assert job.generation_dispatched_at is None
+    assert dispatch.state == "pending"
+
+    db_engine_module = importlib.import_module("app.db.engine")
+    monkeypatch.setattr(db_engine_module, "worker_session", test_db["session_factory"])
+    published = await worker_tasks._publish_job_dispatch_async(
+        dispatch.id,
+        routing=notebook_fallback_routing_dependencies(settings),
+    )
+    assert published["outcome"] == "published"
+
+    job_id = job.id
+    db_session.expire_all()
+    job = await db_session.get(Job, job_id)
     assert job.generation_dispatched_at is not None
+    app.state.dispatch_pipeline.assert_called_once()

@@ -164,6 +164,10 @@ async def test_db(tmp_path, monkeypatch):
 
     monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite+aiosqlite:///{db_path}")
     monkeypatch.setattr(settings, "STORAGE_DIR", storage_dir)
+    # Admission tests override these explicitly; ordinary API tests must not
+    # depend on how much free space happens to remain on the developer host.
+    monkeypatch.setattr(settings, "DISK_RESERVE_BYTES", 0)
+    monkeypatch.setattr(settings, "JOB_DISK_HEADROOM_BYTES", 0)
     monkeypatch.setattr(settings, "CORS_ORIGINS", "http://localhost:3003")
     monkeypatch.setattr(settings, "MP_WEBHOOK_SECRET", "")
     # Suite imune ao .env local: com Turnstile ativo em prod (secret no .env), os testes de
@@ -192,12 +196,14 @@ async def test_db(tmp_path, monkeypatch):
 async def app(test_db, monkeypatch):
     fake_redis = FakeRedis()
     dispatch_pipeline = MagicMock()
+    dispatch_kick = MagicMock()
     rerender_task = SimpleNamespace(delay=MagicMock())
     rerender_task.apply_async = MagicMock(side_effect=lambda **kwargs: rerender_task.delay(*kwargs["args"][:2]))
 
     monkeypatch.setattr(api_routes, "_redis", fake_redis)
     monkeypatch.setattr(worker_tasks, "_redis", fake_redis)
-    monkeypatch.setattr(api_routes, "dispatch_pipeline", dispatch_pipeline)
+    monkeypatch.setattr(worker_tasks, "dispatch_pipeline", dispatch_pipeline)
+    monkeypatch.setattr(api_routes.kick_job_dispatch, "apply_async", dispatch_kick)
     monkeypatch.setattr(worker_tasks, "task_rerender_video", rerender_task)
     monkeypatch.setattr(auth_routes, "send_verification_email", MagicMock(return_value=True))
     monkeypatch.setattr(auth_routes, "send_password_reset_email", MagicMock(return_value=True))
@@ -207,6 +213,7 @@ async def app(test_db, monkeypatch):
     app.dependency_overrides[get_db] = test_db["override_get_db"]
     app.state.fake_redis = fake_redis
     app.state.dispatch_pipeline = dispatch_pipeline
+    app.state.dispatch_kick = dispatch_kick
     app.state.rerender_task = rerender_task
     return app
 

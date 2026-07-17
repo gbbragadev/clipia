@@ -57,6 +57,16 @@ limiter = Limiter(key_func=client_ip)
 _ANALYTICS_NICHES = {"curiosidades", "religioso", "motivacional", "financas", "historias", "humor", "drama"}
 
 
+async def _hash_password_async(password: str) -> str:
+    """Run the deliberately expensive bcrypt hash outside the event loop."""
+    return await asyncio.to_thread(hash_password, password)
+
+
+async def _verify_password_async(plain: str, hashed: str) -> bool:
+    """Run bcrypt verification outside the event loop."""
+    return await asyncio.to_thread(verify_password, plain, hashed)
+
+
 def _ensure_utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
@@ -124,7 +134,7 @@ async def register(request: Request, response: Response, body: RegisterRequest, 
         user = User(
             email=body.email,
             name=body.name,
-            password_hash=hash_password(body.password),
+            password_hash=await _hash_password_async(body.password),
             credits=0,
             email_verified=False,
             verification_code=code,
@@ -181,7 +191,7 @@ async def login(request: Request, response: Response, body: LoginRequest, db: As
     result = await db.execute(select(User).where(User.email == body.email))
     user = result.scalar_one_or_none()
 
-    if user is None or not verify_password(body.password, user.password_hash):
+    if user is None or not await _verify_password_async(body.password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Email ou senha incorretos")
 
     csrf_token = new_csrf_token()
@@ -448,7 +458,7 @@ async def reset_password(request: Request, body: ResetPasswordRequest, db: Async
         await db.rollback()
         raise HTTPException(status_code=400, detail="Token de redefinicao invalido ou expirado")
 
-    user.password_hash = hash_password(body.new_password)
+    user.password_hash = await _hash_password_async(body.new_password)
     user.verification_code = None
     user.verification_expires = None
     user.password_reset_at = now
@@ -519,10 +529,10 @@ async def change_password(
     db: AsyncSession = Depends(get_db),
 ):
     """Change user password."""
-    if not verify_password(body.current_password, user.password_hash):
+    if not await _verify_password_async(body.current_password, user.password_hash):
         raise HTTPException(status_code=400, detail="Senha atual incorreta")
 
-    user.password_hash = hash_password(body.new_password)
+    user.password_hash = await _hash_password_async(body.new_password)
     now = datetime.now(timezone.utc)
     user.password_reset_at = now
     await invalidate_password_reset_tokens(db, user_id=user.id, used_at=now)
@@ -543,7 +553,7 @@ async def delete_account(
     db: AsyncSession = Depends(get_db),
 ):
     """Delete user account."""
-    if not verify_password(body.password, user.password_hash):
+    if not await _verify_password_async(body.password, user.password_hash):
         raise HTTPException(status_code=400, detail="Senha incorreta")
 
     original_email = user.email
@@ -563,7 +573,7 @@ async def delete_account(
     user.marketing_measurement_consented_at = None
     user.verification_code = None
     user.verification_expires = None
-    user.password_hash = hash_password(secrets.token_urlsafe(32))
+    user.password_hash = await _hash_password_async(secrets.token_urlsafe(32))
     now = datetime.now(timezone.utc)
     user.password_reset_at = now
     await cancel_pending_meta_conversions(db, user_id=user.id, reason="account_deleted")

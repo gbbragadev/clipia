@@ -14,6 +14,7 @@ from app.db.models import Job, JobDispatch
 from app.worker.execution_routing import (
     MAX_WAKE_WAIT_SECONDS,
     ExecutionRoutingDependencies,
+    ExecutionTarget,
     ensure_dispatch_execution_target,
     notebook_fallback_routing_dependencies,
 )
@@ -21,6 +22,36 @@ from app.worker.execution_routing import (
 DispatchKind = Literal["generation", "rerender"]
 _BROKER_PUBLISH_LEASE = timedelta(minutes=2)
 _ROUTING_CLAIM_LEASE = _BROKER_PUBLISH_LEASE + timedelta(seconds=MAX_WAKE_WAIT_SECONDS)
+DISPATCH_KICK_TTL_SECONDS = 15 * 60
+_RELEASE_DISPATCH_KICK_LUA = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+
+def dispatch_kick_key(dispatch_id: uuid.UUID | str) -> str:
+    return f"clipia:dispatch-kick:{dispatch_id}"
+
+
+def release_owned_dispatch_kick(redis_client, dispatch_id: uuid.UUID | str, token: str) -> bool:
+    """Release a coalescing key without deleting a newer publisher's token."""
+    key = dispatch_kick_key(dispatch_id)
+    try:
+        evaluate = getattr(redis_client, "eval", None)
+        if callable(evaluate):
+            return bool(evaluate(_RELEASE_DISPATCH_KICK_LUA, 1, key, token))
+
+        current = redis_client.get(key)
+        if isinstance(current, bytes):
+            current = current.decode("utf-8", errors="replace")
+        if current != token:
+            return False
+        redis_client.delete(key)
+        return True
+    except Exception:  # noqa: BLE001 - durable SQL outbox remains the retry authority
+        return False
 
 
 class DispatchSender(Protocol):
@@ -98,6 +129,7 @@ async def publish_dispatch(
     send: DispatchSender,
     allow_republish: bool = False,
     routing: ExecutionRoutingDependencies | None = None,
+    execution_target: ExecutionTarget | None = None,
 ) -> str:
     """Publish a durable outbox row with one broker task id per attempt.
 
@@ -158,6 +190,8 @@ async def publish_dispatch(
         session,
         dispatch_id,
         routing=routing,
+        execution_target=execution_target,
+        publisher_token=publisher_token,
     )
     broker_lease_until = datetime.now(timezone.utc) + _BROKER_PUBLISH_LEASE
     lease_refresh = await session.execute(
