@@ -127,6 +127,25 @@ function Get-RecoverableJunctionTarget([string]$ActivePath) {
     return Get-JunctionTarget $ActivePath
 }
 
+function Remove-ValidatedReparsePoint {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [string]$RefusalMessage = 'Refusing to remove a non-reparse path.'
+    )
+
+    $absolute = Resolve-AbsolutePath $Path
+    $item = Get-Item -LiteralPath $absolute -Force -ErrorAction Stop
+    if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw $RefusalMessage
+    }
+    # Windows PowerShell 5.1 asks through ShouldContinue when Remove-Item sees
+    # a junction to a non-empty directory, even with -Force/-Confirm:$false.
+    # The .NET non-recursive delete removes only the reparse entry and never
+    # traverses into its target.
+    if ($item.PSIsContainer) { [IO.Directory]::Delete($absolute, $false) }
+    else { [IO.File]::Delete($absolute) }
+}
+
 function Restore-PreviousServiceJunction([string]$ActivePath) {
     $active = Resolve-AbsolutePath $ActivePath
     $oldLink = "$active.codex-previous"
@@ -141,17 +160,14 @@ function Complete-ServiceJunctionSwitch([string]$ActivePath) {
     $oldLink = "$(Resolve-AbsolutePath $ActivePath).codex-previous"
     if (Test-Path -LiteralPath $oldLink) {
         [void](Get-JunctionTarget $oldLink)
-        Remove-Item -LiteralPath $oldLink -Force
+        Remove-ServiceJunction -ActivePath $oldLink
     }
 }
 
 function Remove-ServiceJunction([string]$ActivePath) {
     if (-not (Test-Path -LiteralPath $ActivePath)) { return }
-    $item = Get-Item -LiteralPath $ActivePath -Force
-    if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        throw 'Refusing to remove a non-junction active path.'
-    }
-    Remove-Item -LiteralPath $ActivePath -Force
+    Remove-ValidatedReparsePoint -Path $ActivePath `
+        -RefusalMessage 'Refusing to remove a non-junction active path.'
 }
 
 function Remove-SafeReleaseTree {
@@ -173,7 +189,7 @@ function Remove-SafeReleaseTree {
         $directories.Add($directory)
         foreach ($item in @(Get-ChildItem -LiteralPath $directory -Force -ErrorAction Stop)) {
             if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                Remove-Item -LiteralPath $item.FullName -Force
+                Remove-ValidatedReparsePoint -Path $item.FullName
             }
             elseif ($item.PSIsContainer) { $pending.Push($item.FullName) }
             else { Remove-Item -LiteralPath $item.FullName -Force }
@@ -201,11 +217,8 @@ function Switch-ServiceJunction {
 
     foreach ($temporaryLink in @($nextLink)) {
         if (Test-Path -LiteralPath $temporaryLink) {
-            $temporaryItem = Get-Item -LiteralPath $temporaryLink -Force
-            if (-not ($temporaryItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                throw 'Refusing to remove a non-junction temporary path.'
-            }
-            Remove-Item -LiteralPath $temporaryLink -Force
+            Remove-ValidatedReparsePoint -Path $temporaryLink `
+                -RefusalMessage 'Refusing to remove a non-junction temporary path.'
         }
     }
     if (Test-Path -LiteralPath $oldLink) {

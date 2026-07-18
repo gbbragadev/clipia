@@ -7,6 +7,8 @@ import subprocess
 import time
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 NOTEBOOK = ROOT / "scripts" / "notebook"
 
@@ -66,6 +68,44 @@ def make_candidate(tmp_path: Path, *, published: bool = False) -> tuple[Path, Pa
             encoding="utf-8",
         )
     return releases, candidate, revision
+
+
+@pytest.mark.skipif(os.name != "nt", reason="junction behavior is Windows-specific")
+def test_restore_previous_junction_is_noninteractive_and_preserves_both_targets(tmp_path: Path) -> None:
+    common = NOTEBOOK / "release-common.ps1"
+    services = tmp_path / "services"
+    current_target = services / "releases" / "clipia-current"
+    previous_target = services / "releases" / "clipia-previous"
+    active = services / "clipia"
+    previous = services / "clipia.codex-previous"
+    current_target.mkdir(parents=True)
+    previous_target.mkdir(parents=True)
+    (current_target / "current-sentinel.txt").write_text("current", encoding="utf-8")
+    (previous_target / "previous-sentinel.txt").write_text("previous", encoding="utf-8")
+
+    command = f"""
+$ErrorActionPreference = 'Stop'
+. {ps_literal(common)}
+New-Item -ItemType Junction -Path {ps_literal(active)} -Target {ps_literal(current_target)} | Out-Null
+New-Item -ItemType Junction -Path {ps_literal(previous)} -Target {ps_literal(previous_target)} | Out-Null
+$restored = Restore-PreviousServiceJunction -ActivePath {ps_literal(active)}
+[ordered]@{{
+    restored = $restored
+    active_target = Get-JunctionTarget {ps_literal(active)}
+    previous_exists = Test-Path -LiteralPath {ps_literal(previous)}
+}} | ConvertTo-Json -Compress
+"""
+    completed = run_powershell(command)
+
+    assert completed.returncode == 0, completed.stderr
+    payload = json.loads(completed.stdout.strip().splitlines()[-1])
+    assert payload == {
+        "restored": True,
+        "active_target": str(previous_target),
+        "previous_exists": False,
+    }
+    assert (current_target / "current-sentinel.txt").read_text(encoding="utf-8") == "current"
+    assert (previous_target / "previous-sentinel.txt").read_text(encoding="utf-8") == "previous"
 
 
 def test_release_candidate_is_reproducible_locked_and_recursively_secret_free() -> None:
