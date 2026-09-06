@@ -631,6 +631,27 @@ async def test_new_mp_purchase_requires_exact_snapshot_but_ignores_later_catalog
 
 
 @pytest.mark.asyncio
+async def test_new_mp_purchase_accepts_exact_snapshot_when_provider_omits_preference_id(
+    db_session, purchase_factory, verified_user, monkeypatch
+):
+    purchase = await purchase_factory(snapshot=True)
+    payment = _mp_payment(purchase, "approved")
+    payment["preference_id"] = None
+    _patch_mp(monkeypatch, {"123": payment})
+
+    result = await process_webhook("123", db_session)
+
+    expected_delta = purchase.credits_amount + purchase.bonus_credits
+    assert (result.applied, result.balance_delta, result.state) == (True, expected_delta, "paid")
+    db_session.expire_all()
+    refreshed = await db_session.get(CreditPurchase, purchase.id)
+    assert refreshed.status == "approved"
+    assert refreshed.payment_state == "paid"
+    assert refreshed.mp_payment_id == "123"
+    assert (await db_session.get(User, verified_user.id)).credits == 5 + expected_delta
+
+
+@pytest.mark.asyncio
 async def test_new_mp_purchase_missing_snapshot_metadata_is_rejected_without_claim(
     db_session, purchase_factory, verified_user, monkeypatch
 ):

@@ -445,13 +445,23 @@ async def process_webhook(payment_id: str, db: AsyncSession) -> PaymentEventResu
             await db.rollback()
             logger.warning("Mercado Pago snapshot metadata mismatch for payment %s", payment_id)
             return _not_applied()
-        proven_checkout_id = str(preference_id or "").strip() or None
+        provider_checkout_id = str(preference_id or "").strip() or None
         stored_checkout_id = (
             str(preview.mp_preference_id).strip() if preview.mp_preference_id not in (None, "", "pending") else None
         )
-        if proven_checkout_id is None or (stored_checkout_id and proven_checkout_id != stored_checkout_id):
+        if provider_checkout_id is None and stored_checkout_id is None:
             await db.rollback()
             return _not_applied()
+        if (
+            provider_checkout_id is not None
+            and stored_checkout_id is not None
+            and provider_checkout_id != stored_checkout_id
+        ):
+            await db.rollback()
+            return _not_applied()
+        # Mercado Pago omits preference_id on some PIX payments. Exact
+        # authoritative snapshot metadata lets the stored checkout complete the binding.
+        proven_checkout_id = provider_checkout_id or stored_checkout_id
     elif preview.snapshot_version is None:
         stored_checkout_id = (
             str(preview.mp_preference_id).strip() if preview.mp_preference_id not in (None, "", "pending") else None
